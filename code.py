@@ -404,3 +404,25 @@ if n:
     fig.text(0.03, 0.03, f"{len(only_a) + len(only_b)} rows could not be paired; see the Excel.", fontsize=10, color=MUTED)
     chart_file = f"{OUT_DIR}/PDF_compare_chart_{datetime.date.today().isoformat()}.png"
     plt.savefig(chart_file, dpi=140); plt.show(); print("Saved:", chart_file)
+
+# COMMAND ----------
+
+# STEP 10 - layout check for the second PDF (prints where the text sits on the page, for the rows that went wrong)
+def show_b(name, page, up=4, parts=12):
+    L = lines_b[page - 1]
+    for r in use_headers(rows_from_lines(L, page), L):
+        if key(r["Name"]) == key(name):
+            print(f"=== page {page} '{r['Name']}': kept {len(r['vals'])} | cols: {r['Columns']} | group: {r['Group']} | left out: {r['Left out']}")
+            for k in range(max(1, r["Line"] - up), r["Line"] + 1):
+                print(f"  line {k}: " + "  ".join(f"[{x:.0f},{w:.0f}] {t}" for x, w, t, s in L[k - 1][:parts]))
+            return
+if n:
+    a = res[res["Column"] == "(number of values)"]
+    if len(a): show_b(a.iloc[0][f"{NAME_B} row name"], int(a.iloc[0][f"{NAME_B} page"]))
+    b = res[res["Match?"] == "No match"]
+    if len(b):
+        top = b.groupby([f"{NAME_B} row name", f"{NAME_B} page"]).size().idxmax(); show_b(top[0], int(top[1]))
+for pg, L in enumerate(lines_b, 1):
+    hit = [k for k, ln in enumerate(L) if sum(bool(vs_label(_clean(t)) or VALNAME.match(_clean(t))) for x, w, t, s in ln) >= 3]
+    for k in sorted({j for h in hit[:1] for j in range(max(0, h - 3), h + 1)}):
+        print(f"KPI page {pg} line {k+1}: " + "  ".join(f"[{x:.0f},{w:.0f}] {t}" for x, w, t, s in L[k][:14]))
