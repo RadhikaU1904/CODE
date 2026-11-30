@@ -86,20 +86,18 @@ def rows_from_lines(lines, page):
     return rows
 
 def header_lines(lines):
-    """lines with only words (a table header like 'Week 43  MTD  QTD' or 'Actual  vs LY'): line number -> [(x, width, text)]"""
+    """lines that carry header words: line number -> [(x, width, text)]. Numbers on the same line (chart labels beside the table)
+       are ignored, so a header is still found when a chart sits next to it. A table row has only one name, so it is never a header."""
     out = {}
     small = lambda vals: all(re.fullmatch(r"\d{1,2}", v) for v in vals)
     for n, ln in enumerate(lines, 1):
-        words, ok = [], True
+        words = []
         for x, w, t, s in ln:
             p = split_piece(t)
-            if p is None: continue
-            if VALNAME.match(_clean(t)): ok = False; break                              # '-0.9% vs LY' is a value with its label, not a header
+            if p is None or VALNAME.match(_clean(t)): continue                         # '-0.9% vs LY' is a value with its label
             if p[0] == "name": words.append((x, w, p[1]))
             elif p[0] == "both" and small(p[2]): words.append((x, w, t.strip()))     # 'Week 43' is a header word, not a metric
-            elif p[0] == "vals" and small(p[1]): continue
-            else: ok = False; break
-        if ok and len(words) >= 2: out[n] = words
+        if len(words) >= 2: out[n] = words
     return out
 
 def use_headers(rows, lines):
@@ -107,7 +105,7 @@ def use_headers(rows, lines):
        (a word above 3 or more numbers is a title, not a column). Among such lines, take the one that covers the most numbers
        (the nearest one if equal). Numbers outside those columns (chart labels beside the table) are left out, every kept number
        gets its column name, and the header line just above (Week / MTD / YTD, or division names) is added as the group."""
-    heads = header_lines(lines)
+    heads, used_heads = header_lines(lines), set()
     def above(h, v): return abs(h[0] - v[0]) <= (h[1] + v[1]) / 2 + 0.25 * max(h[1], v[1])
     for r in rows:
         r["Columns"], r["Group"], r["Left out"] = "", "", ""
@@ -129,7 +127,7 @@ def use_headers(rows, lines):
             best = max(groups, key=cover)
             if len(best) >= 2 and cover(best) * 2 >= len(known): cands.append((cover(best), m, best, g))
         if not cands: continue
-        cov, m, best, g = max(cands, key=lambda c: (c[0], c[1]))
+        cov, m, best, g = max(cands, key=lambda c: c[1])              # the nearest header line above the row
         lo = min(h[0] - h[1] / 2 for h in best) - 0.5 * g
         hi = max(h[0] + h[1] / 2 for h in best) + 0.5 * g
         keep, cols, out = [], [], []
@@ -141,8 +139,10 @@ def use_headers(rows, lines):
             if 2 <= len(top) <= len(best):
                 r["Group"] = " | ".join(min(top, key=lambda h: abs(h[0] - r["pos"][k][0]))[2] if r["pos"][k] else "?" for k in keep)
                 break
-        r["Left out"], r["Columns"] = " ".join(out), " | ".join(cols)
+        r["Left out"], r["Columns"] = " ".join(out), " | ".join(cols); used_heads.add(m)
         for key in ("vals", "pos", "conf"): r[key] = [r[key][k] for k in keep]
+    for r in rows:                                    # numbers sitting on a header line (chart labels) do not make a table row
+        if r["Line"] in used_heads and not r["Columns"]: r["Name"] = ""
     return rows
 
 VALNAME = re.compile(rf"^((?:{ONE})(?:\s*(?:Δ|pts))?)\s+([A-Za-z].*)$")          # '-0.9% vs LY'  ->  value, label
@@ -159,7 +159,6 @@ def kpi_cards(lines, page):
         left = min(h[0] - h[1] / 2 for h in words)
         vline, hit = None, {}
         for n in range(m + 1, min(m + 3, len(lines)) + 1):
-            if n in heads: break
             parsed = [(x, w, s, split_piece(t)) for x, w, t, s in lines[n - 1]]
             nums = [(x, w, p[1][0], s) for x, w, s, p in parsed if p and p[0] == "vals" and len(p[1]) == 1]
             row_name = any(p and p[0] in ("name", "both") and x + w / 2 < left for x, w, s, p in parsed)       # a table row starts with its name on the left
@@ -173,7 +172,7 @@ def kpi_cards(lines, page):
         near = lambda x: min(hit, key=lambda i: abs(words[i][0] - x))
         subs, last = {i: [] for i in hit}, vline
         for n in range(vline, min(vline + 3, len(lines)) + 1):
-            if n in heads and n != vline: break
+            has_vs = any(VALNAME.match(_clean(t)) or re.match(r"(pts\s+)?vs\b", _clean(t), re.I) for x, w, t, s in lines[n - 1])
             ln, k, got = lines[n - 1], 0, False
             main_x = {hit[i][0] for i in hit} if n == vline else set()
             while k < len(ln):
@@ -185,8 +184,14 @@ def kpi_cards(lines, page):
                     nxt = _clean(ln[k][2]) if k < len(ln) else ""
                     prv = next((q for q in reversed(ln[:k - 1]) if (split_piece(q[2]) or ("",))[0] == "name" and near(q[0]) == near(x)), None)
                     if re.match(r"(vs|pts)\b", nxt, re.I): subs[near(x)].append((nxt, p[1][0], s)); k += 1; got = True   # '-0.9%'  'vs LY'
-                    elif prv: subs[near(x)].append((_clean(prv[2]), p[1][0], s)); got = True                               # 'Excl. Rx AUR Deflation'  '9.8%'
+                    else:
+                        if prv is None and n == vline + 1 and not has_vs:                                                      # label sits one line up, in the same card
+                            prv = next((q for q in lines[vline - 1] if (split_piece(q[2]) or ("",))[0] == "name" and near(q[0]) == near(x)), None)
+                        if prv and not re.fullmatch(r"\d{1,2}", p[1][0]): subs[near(x)].append((_clean(prv[2]), p[1][0], s)); got = True   # 'Excl. Rx AUR Deflation'  '9.8%'
             if got or n == vline: last = n
+            if n > vline and has_vs: break
+        VS = re.compile(r"^(?:pts\s+)?vs\b", re.I)
+        if sum(bool(VS.match(lab)) for i in hit for lab, v, s in subs[i]) < 2: continue      # no 'number vs LY' lines under it -> a table, not cards
         for i in sorted(hit):
             cards.append({"Page": page, "Line": m, "Name": words[i][2], "Kind": "KPI card", "Group": "", "Left out": "",
                           "Columns": " | ".join(["Value"] + [lab for lab, v, s in subs[i]]),
@@ -198,7 +203,7 @@ def kpi_cards(lines, page):
 # COMMAND ----------
 
 # STEP 3 - read every page as a picture
-print("Code version 9: tables with column headers + KPI cards")
+print("Code version 10: tables with column headers + KPI cards")
 import pypdfium2 as pdfium
 from rapidocr_onnxruntime import RapidOCR
 ocr, doc, SCALE = RapidOCR(), pdfium.PdfDocument(PDF_PATH), 3
