@@ -208,7 +208,7 @@ def kpi_cards(lines, page):
 # COMMAND ----------
 
 # STEP 3 - read every page as a picture
-print("Code version 11: tables with column headers + KPI cards")
+print("Code version 12: tables with column headers + KPI cards")
 import pypdfium2 as pdfium
 from rapidocr_onnxruntime import RapidOCR
 ocr, doc, SCALE = RapidOCR(), pdfium.PdfDocument(PDF_PATH), 3
@@ -243,18 +243,21 @@ print(metrics.groupby("Page").agg(Rows=("Name", "size"), Numbers=("How many", "s
 
 # STEP 4 - look at one page (change the number)
 SHOW_PAGE = 1
-display(metrics[metrics["Page"] == SHOW_PAGE])
+if len(metrics[metrics["Page"] == SHOW_PAGE]): display(metrics[metrics["Page"] == SHOW_PAGE])
+else: print("No table rows on this page.")
 
 # COMMAND ----------
 
 # STEP 4a - KPI cards: card title, its big number, and the small numbers under it (the Columns field says what each value is)
-display(kpis[["Page", "Name", "Columns"] + [c for c in kpis.columns if c.startswith("Value")][:5]])
+if len(kpis): display(kpis[["Page", "Name", "Columns"] + [c for c in kpis.columns if c.startswith("Value")][:5]])
+else: print("No KPI cards found in this PDF.")
 print("Raw text of the KPI lines, for checking:"); print("\n".join(kpi_raw))
 
 # COMMAND ----------
 
 # STEP 4b - rows that look like a table row but have no column header above them (chart legends, or a table the code could not read)
-display(nohead[["Page", "Line", "Name", "How many", "Value 1", "Value 2"]])
+if len(nohead): display(nohead[["Page", "Line", "Name", "How many", "Value 1", "Value 2"]])
+else: print("None. Every table row has a column header.")
 
 # COMMAND ----------
 
