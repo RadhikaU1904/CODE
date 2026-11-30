@@ -198,6 +198,7 @@ def kpi_cards(lines, page):
 # COMMAND ----------
 
 # STEP 3 - read every page as a picture
+print("Code version 9: tables with column headers + KPI cards")
 import pypdfium2 as pdfium
 from rapidocr_onnxruntime import RapidOCR
 ocr, doc, SCALE = RapidOCR(), pdfium.PdfDocument(PDF_PATH), 3
