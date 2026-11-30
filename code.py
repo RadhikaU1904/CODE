@@ -1,122 +1,268 @@
-# %pip install openpyxl   <- run this first in its own cell if you get 'No module named openpyxl'
+# Databricks notebook source
+# MAGIC %md
+# MAGIC # Test: read the Power BI PDF as a picture (OCR), no manual list
+# MAGIC Same idea as pdf_extract_any, but the page is read like a photo. Only reads the PDF and saves one Excel in your folder.
+
+# COMMAND ----------
+
+# MAGIC %pip install pypdfium2 rapidocr-onnxruntime openpyxl
+
+# COMMAND ----------
+
+# STEP 1 - the only thing you change
+PDF_PATH = "/Workspace/Users/your.name/powerbi.pdf"
+OUT_DIR  = "."
+
+# COMMAND ----------
+
+# STEP 2 - rules (nothing to change)
+import re, datetime
 import pandas as pd
-import matplotlib.pyplot as plt
-from matplotlib.patches import Patch
+ONE = r"-?\$?\d[\d,]*\.?\d*[KMB%]?|NA"                       # one number: $402.4M, -9.8%, 1,775, NA
+NUMS = re.compile(rf"(?:{ONE})(?:\s*(?:Δ|△|pts))?")
+def split_piece(t):
+    """one piece of text from the picture -> ('name', text) or ('vals', [numbers])"""
+    t = t.replace("−", "-").replace("–", "-").strip(" ▲▼↑↓")
+    t = re.sub(r"(-?\d+\.\d+)\s?[AΔ△∆±]+(?=\s|$)", r"\1 Δ", t)       # the picture reads the Δ sign as 'A' or '±': '2.9A', '3.5 ±' -> '2.9 Δ'
+    t = re.sub(r"(\d[KMB%]?)\s?[^\w\s$%.,()\-Δ]+(?=\s|$)", r"\1", t)       # any other stray symbol right after a number is dropped            # the picture often reads the Δ sign as 'A': '2.9A' -> '2.9 Δ'
+    if not t: return None
+    if re.fullmatch(rf"(?:(?:{ONE})\s*(?:Δ|△|pts)?\s*)+", t): return ("vals", [m.strip() for m in NUMS.findall(t)])
+    m = re.match(rf"^(.*?[A-Za-z)%$])\s+((?:(?:{ONE})\s*(?:Δ|△|pts)?\s*)+)$", t)       # 'Pharmacy $406.3M -$1.9M' read as one piece
+    if m and any(c.isdigit() for c in m.group(2)): return ("both", m.group(1).strip(), [x.strip() for x in NUMS.findall(m.group(2))])
+    return ("name", t)
+def to_lines(result, gap=None):
+    """group pieces into lines: a piece joins a line only if it sits at the same height as that line's first piece
+       (half a text-height apart at most), so two table rows that are close together are never glued into one.
+       Then a line that has only numbers (no name) is joined to the closest line just above or below that has a name,
+       if their numbers sit in different columns - this catches numbers printed a little higher or lower than their name."""
+    items = []
+    for b, t, s in (result or []):
+        ys, xs = [p[1] for p in b], [p[0] for p in b]
+        items.append((sum(ys) / 4, sum(xs) / 4, max(ys) - min(ys), max(xs) - min(xs), t, float(s)))
+    items.sort()
+    lines = []                                   # each line: [anchor_y, height, [(x, width, t, s)]]
+    for y, x, h, w, t, s in items:
+        if lines and abs(y - lines[-1][0]) <= 0.5 * max(h, lines[-1][1]):
+            lines[-1][2].append((x, w, t, s))
+        else:
+            lines.append([y, h, [(x, w, t, s)]])
+    has_name = lambda ln: any((split_piece(t) or ("vals",))[0] != "vals" for x, w, t, s in ln[2])
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        if not has_name(ln):
+            best = None
+            for j in (i - 1, i + 1):
+                if 0 <= j < len(lines) and has_name(lines[j]):
+                    d = abs(lines[j][0] - ln[0])
+                    free = all(abs(x - x2) > 0.6 * ln[1] * 4 for x, _, _, _ in ln[2] for x2, _, _, _ in lines[j][2])
+                    if d <= 1.2 * max(ln[1], lines[j][1]) and free and (best is None or d < best[1]): best = (j, d)
+            if best:
+                lines[best[0]][2] += ln[2]; lines.pop(i)
+                if best[0] < i: continue
+                continue
+        i += 1
+    return [sorted(ln[2]) for ln in lines]
+def rows_from_lines(lines, page):
+    """lines -> rows. Every number keeps its position (x, width) so we can check which table column it sits under."""
+    rows = []
+    for n, ln in enumerate(lines, 1):
+        cur = None
+        for x, w, t, s in ln:
+            p = split_piece(t)
+            if p is None: continue
+            if p[0] == "name":
+                cur = {"Page": page, "Line": n, "Name": p[1], "vals": [], "pos": [], "conf": []}; rows.append(cur); continue
+            vals = p[2] if p[0] == "both" else p[1]
+            if p[0] == "both":
+                cur = {"Page": page, "Line": n, "Name": p[1], "vals": [], "pos": [], "conf": []}; rows.append(cur)
+                pos = [None] * len(vals)                                   # numbers glued to a name: position unknown, always kept
+            else:
+                if cur is None:
+                    cur = {"Page": page, "Line": n, "Name": "", "vals": [], "pos": [], "conf": []}; rows.append(cur)
+                m = len(vals); left = x - w / 2                            # several numbers in one piece: share its width
+                pos = [(left + w * (2 * k + 1) / (2 * m), w / m) for k in range(m)]
+            cur["vals"] += vals; cur["pos"] += pos; cur["conf"] += [s] * len(vals)
+    return rows
 
-# ---- change only these 3 lines each day ----
-path  = "/Workspace/Users/your.name/Dashboard_vs_PowerBI_W43_Nov30_2026.xlsx"   # right-click the file > Copy path
-as_of = "Nov 30, 2026, 10:00 AM"
-week  = "Week 43 (Nov 21 – Nov 27, 2026 · full week)"
+def header_lines(lines):
+    """lines with only words (a table header like 'Week 43  MTD  QTD' or 'Actual  vs LY'): line number -> [(x, width, text)]"""
+    out = {}
+    small = lambda vals: all(re.fullmatch(r"\d{1,2}", v) for v in vals)
+    for n, ln in enumerate(lines, 1):
+        words, ok = [], True
+        for x, w, t, s in ln:
+            p = split_piece(t)
+            if p is None: continue
+            if VALNAME.match(_clean(t)): ok = False; break                              # '-0.9% vs LY' is a value with its label, not a header
+            if p[0] == "name": words.append((x, w, p[1]))
+            elif p[0] == "both" and small(p[2]): words.append((x, w, t.strip()))     # 'Week 43' is a header word, not a metric
+            elif p[0] == "vals" and small(p[1]): continue
+            else: ok = False; break
+        if ok and len(words) >= 2: out[n] = words
+    return out
 
-tabs = ["Executive Summary", "Sales & Volume", "Category & Operations", "Geography", "Rx Delivery"]
-labels = ["Match", "Match – style only", "No match"]
-colors = ["#2E9E5B", "#E8A93B", "#D64545"]          # green, amber, red
-INK, MUTED = "#1A1A1A", "#6B7280"
+def use_headers(rows, lines):
+    """For each row, find its table header: a line of words above it where each word sits above 1 or 2 of the row's numbers
+       (a word above 3 or more numbers is a title, not a column). Among such lines, take the one that covers the most numbers
+       (the nearest one if equal). Numbers outside those columns (chart labels beside the table) are left out, every kept number
+       gets its column name, and the header line just above (Week / MTD / YTD, or division names) is added as the group."""
+    heads = header_lines(lines)
+    def above(h, v): return abs(h[0] - v[0]) <= (h[1] + v[1]) / 2 + 0.25 * max(h[1], v[1])
+    for r in rows:
+        r["Columns"], r["Group"], r["Left out"] = "", "", ""
+        known = [p for p in r["pos"] if p]
+        if len(known) < 2: continue
+        cands = []
+        for m in range(r["Line"] - 1, max(0, r["Line"] - 30), -1):
+            if m not in heads: continue
+            cols = sorted(h for h in heads[m] if 1 <= sum(above(h, p) for p in known) <= 2)
+            if len(cols) < 2: continue
+            gaps = [b[0] - a[0] for a, b in zip(cols, cols[1:])]
+            g = sorted(gaps)[len(gaps) // 2]
+            groups, cur = [], [cols[0]]
+            for h, gap in zip(cols[1:], gaps):
+                if gap > 2.2 * g: groups.append(cur); cur = []
+                cur.append(h)
+            groups.append(cur)
+            cover = lambda grp: sum(any(above(h, p) for h in grp) for p in known)
+            best = max(groups, key=cover)
+            if len(best) >= 2 and cover(best) * 2 >= len(known): cands.append((cover(best), m, best, g))
+        if not cands: continue
+        cov, m, best, g = max(cands, key=lambda c: (c[0], c[1]))
+        lo = min(h[0] - h[1] / 2 for h in best) - 0.5 * g
+        hi = max(h[0] + h[1] / 2 for h in best) + 0.5 * g
+        keep, cols, out = [], [], []
+        for k, (v, p) in enumerate(zip(r["vals"], r["pos"])):
+            if p and not (lo <= p[0] <= hi): out.append(v); continue
+            keep.append(k); cols.append(min(best, key=lambda h: abs(h[0] - p[0]))[2] if p else "?")
+        for m2 in (m - 1, m - 2):                                           # the header line above: Week / MTD / YTD, or division names
+            top = [h for h in heads.get(m2, []) if lo <= h[0] <= hi]
+            if 2 <= len(top) <= len(best):
+                r["Group"] = " | ".join(min(top, key=lambda h: abs(h[0] - r["pos"][k][0]))[2] if r["pos"][k] else "?" for k in keep)
+                break
+        r["Left out"], r["Columns"] = " ".join(out), " | ".join(cols)
+        for key in ("vals", "pos", "conf"): r[key] = [r[key][k] for k in keep]
+    return rows
 
-def count(df):
-    c = df["Match?"].value_counts()
-    return [int(c.get(k, 0)) for k in labels]
+VALNAME = re.compile(rf"^((?:{ONE})(?:\s*(?:Δ|pts))?)\s+([A-Za-z].*)$")          # '-0.9% vs LY'  ->  value, label
+def _clean(t):
+    t = t.replace("−", "-").replace("–", "-").strip(" ▲▼↑↓")
+    return re.sub(r"(-?\d+\.\d+)\s?[AΔ△∆±]+(?=\s|$)", r"\1 Δ", t)
 
-per_tab = {t: count(pd.read_excel(path, sheet_name=t)) for t in tabs}
-overall = [sum(v[i] for v in per_tab.values()) for i in range(3)]
-total = sum(overall)
-same = (overall[0] + overall[1]) / total * 100
+def kpi_cards(lines, page):
+    """KPI cards: a line of titles, one big number under each title, then small 'number + label' lines (for example '-0.9% vs LY').
+       Returns (one row per card, the line numbers used, raw text of those lines for checking)."""
+    heads, cards, used, raw = header_lines(lines), [], set(), []
+    for m in sorted(heads):
+        words = heads[m]
+        left = min(h[0] - h[1] / 2 for h in words)
+        vline, hit = None, {}
+        for n in range(m + 1, min(m + 3, len(lines)) + 1):
+            if n in heads: break
+            parsed = [(x, w, s, split_piece(t)) for x, w, t, s in lines[n - 1]]
+            nums = [(x, w, p[1][0], s) for x, w, s, p in parsed if p and p[0] == "vals" and len(p[1]) == 1]
+            row_name = any(p and p[0] in ("name", "both") and x + w / 2 < left for x, w, s, p in parsed)       # a table row starts with its name on the left
+            h2 = {}
+            for v in nums:
+                i = min(range(len(words)), key=lambda i: abs(words[i][0] - v[0]))
+                if abs(words[i][0] - v[0]) <= (words[i][1] + v[1]) / 2: h2.setdefault(i, v)
+            if nums and not row_name and len(h2) >= 2 and len(h2) >= 0.6 * len(nums) and len(h2) >= 0.6 * len(words):
+                vline, hit = n, h2; break
+        if vline is None: continue
+        near = lambda x: min(hit, key=lambda i: abs(words[i][0] - x))
+        subs, last = {i: [] for i in hit}, vline
+        for n in range(vline, min(vline + 3, len(lines)) + 1):
+            if n in heads and n != vline: break
+            ln, k, got = lines[n - 1], 0, False
+            main_x = {hit[i][0] for i in hit} if n == vline else set()
+            while k < len(ln):
+                x, w, t, s = ln[k]; t2 = _clean(t); p = split_piece(t); k += 1
+                vm = VALNAME.match(t2)
+                if vm: subs[near(x)].append((vm.group(2).strip(), vm.group(1).strip(), s)); got = True                 # '-0.9% vs LY'
+                elif p and p[0] == "both" and len(p[2]) == 1: subs[near(x)].append((p[1], p[2][0], s)); got = True      # 'Excl. Rx AUR Deflation 9.8%'
+                elif p and p[0] == "vals" and len(p[1]) == 1 and x not in main_x:
+                    nxt = _clean(ln[k][2]) if k < len(ln) else ""
+                    prv = next((q for q in reversed(ln[:k - 1]) if (split_piece(q[2]) or ("",))[0] == "name" and near(q[0]) == near(x)), None)
+                    if re.match(r"(vs|pts)\b", nxt, re.I): subs[near(x)].append((nxt, p[1][0], s)); k += 1; got = True   # '-0.9%'  'vs LY'
+                    elif prv: subs[near(x)].append((_clean(prv[2]), p[1][0], s)); got = True                               # 'Excl. Rx AUR Deflation'  '9.8%'
+            if got or n == vline: last = n
+        for i in sorted(hit):
+            cards.append({"Page": page, "Line": m, "Name": words[i][2], "Kind": "KPI card", "Group": "", "Left out": "",
+                          "Columns": " | ".join(["Value"] + [lab for lab, v, s in subs[i]]),
+                          "vals": [hit[i][2]] + [v for lab, v, s in subs[i]], "pos": [None] * (1 + len(subs[i])), "conf": [hit[i][3]] + [s for lab, v, s in subs[i]]})
+        used |= set(range(vline, last + 1))
+        for n in range(m, last + 1): raw.append(f"page {page} line {n}: " + "   ".join(f"[x={x:.0f}] {t}" for x, w, t, s in lines[n - 1]))
+    return cards, used, raw
 
-fig = plt.figure(figsize=(15, 7.6))
-fig.patch.set_facecolor("white")
-gs = fig.add_gridspec(1, 2, width_ratios=[1, 1.25], left=0.02, right=0.97, top=0.74, bottom=0.30, wspace=0.12)
+# COMMAND ----------
 
-# ---- left: pie (donut) for overall ----
-ax = fig.add_subplot(gs[0, 0])
-ax.pie(overall, colors=colors, startangle=90, counterclock=False,
-       wedgeprops=dict(width=0.34, edgecolor="white", linewidth=3))
-ax.text(0, 0, f"{same:.1f}%", ha="center", va="center", fontsize=38, fontweight="bold", color=INK)
-ax.set_title("Overall (all tabs)", fontsize=15, fontweight="bold", color=INK, pad=10)
-ax.text(0, -1.20, f"{overall[0]} match · {overall[1]} style only · {overall[2]} no match",
-        ha="center", va="top", fontsize=12, color=MUTED)
-ax.text(0, -1.38, f"{total} numbers compared", ha="center", va="top", fontsize=11, color=MUTED)
+# STEP 3 - read every page as a picture
+import pypdfium2 as pdfium
+from rapidocr_onnxruntime import RapidOCR
+ocr, doc, SCALE = RapidOCR(), pdfium.PdfDocument(PDF_PATH), 3
+rows, all_lines, kpi_raw = [], [], []
+for i in range(len(doc)):
+    img = doc[i].render(scale=SCALE).to_numpy()
+    try: result = ocr(img, use_cls=False)[0]
+    except TypeError: result = ocr(img)[0]
+    lines = to_lines(result)
+    all_lines.append(lines)
+    page_rows = use_headers(rows_from_lines(lines, i + 1), lines)
+    cards, used, raw = kpi_cards(lines, i + 1); kpi_raw += raw
+    rows += [r for r in page_rows if r["Line"] not in used] + cards          # the lines of a KPI block are read as cards, not as rows
+width = max((len(r["vals"]) for r in rows), default=0)
+for r in rows:
+    v, c = r.pop("vals"), r.pop("conf"); r.pop("pos")
+    r["How many"] = len(v); r["Lowest confidence"] = round(min(c), 2) if c else None
+    one_letter = bool(r["Name"]) and re.fullmatch(r"[A-Za-z]\s?\d*", r["Name"].strip()) is not None    # map labels like 'R 52' or 'R56' are not metrics
+    named = bool(r["Name"]) and len(v) >= 2 and not one_letter
+    # a real table row sits under column headers. Charts and maps have no column headers, so they never become table rows.
+    r["Kind"] = r.get("Kind") or ("Table row" if named and r["Columns"] else ("No header found - check" if named else ("Text only" if not v else "Chart / map / other number")))
+    for k in range(width): r[f"Value {k+1}"] = v[k] if k < len(v) else ""
+df = pd.DataFrame(rows)
+metrics = df[df["Kind"] == "Table row"]
+nohead = df[df["Kind"] == "No header found - check"]
+kpis = df[df["Kind"] == "KPI card"]
+print(f"Pages read: {len(doc)}   |   table rows: {len(metrics)}  with {int(metrics['How many'].sum())} numbers   |   KPI cards: {len(kpis)}  with {int(kpis['How many'].sum())} numbers   |   rows with no header found: {len(nohead)}   |   chart / map / other numbers: {int(df[df['Kind']=='Chart / map / other number']['How many'].sum())}")
+print(f"rows where numbers outside the table columns were left out: {(metrics['Left out'] != '').sum()}")
+print(metrics.groupby("Page").agg(Rows=("Name", "size"), Numbers=("How many", "sum")).to_string())
 
-# ---- right: one vertical bar graph for all tabs ----
-bx = fig.add_subplot(gs[0, 1])
-for xi, t in enumerate(tabs):
-    v = per_tab[t]; n = sum(v); bottom = 0
-    for val, col in zip(v, colors):
-        h = val / n * 100
-        if h > 0:
-            bx.bar(xi, h, bottom=bottom, color=col, width=0.6, edgecolor="white", linewidth=2)
-        bottom += h
-    bx.text(xi, 102, f"{(v[0] + v[1]) / n * 100:.1f}%", ha="center", va="bottom",
-            fontsize=14, fontweight="bold", color=INK)
-    bx.text(xi, -4, t.replace(" & ", " &\n"), ha="center", va="top", fontsize=12, color=INK)
-    bx.text(xi, -17, f"{v[0]} match\n{v[1]} style only\n{v[2]} no match",
-            ha="center", va="top", fontsize=9.5, color=MUTED, linespacing=1.4)
-bx.set_xlim(-0.6, len(tabs) - 0.4); bx.set_ylim(0, 100); bx.axis("off")
-bx.set_title("By tab", fontsize=15, fontweight="bold", color=INK, pad=34)
+# COMMAND ----------
 
-fig.legend(handles=[Patch(color=c, label=l) for c, l in zip(colors, labels)], loc="upper right",
-           bbox_to_anchor=(0.99, 0.905), frameon=False, fontsize=12, labelcolor=INK, ncol=3)
-fig.text(0.03, 0.93, "Health and Wellness Weekly Trade Report (Power BI vs Databricks)", fontsize=20, fontweight="bold", color=INK)
-fig.text(0.03, 0.875, f"As of {as_of}  ·  {week}", fontsize=13, color=MUTED)
-fig.text(0.03, 0.03, "Style only = same number, different look ($ sign or Δ).  "
-         f"{overall[2]} numbers differ today; details are in the Excel.", fontsize=10, color=MUTED)
-out = path.rsplit("/", 1)[0] + "/Validation_Chart.png"      # saved next to the Excel
-plt.savefig(out, dpi=140)
+# STEP 4 - look at one page (change the number)
+SHOW_PAGE = 1
+display(metrics[metrics["Page"] == SHOW_PAGE])
+
+# COMMAND ----------
+
+# STEP 4a - KPI cards: card title, its big number, and the small numbers under it (the Columns field says what each value is)
+display(kpis[["Page", "Name", "Columns"] + [c for c in kpis.columns if c.startswith("Value")][:5]])
+print("Raw text of the KPI lines, for checking:"); print("\n".join(kpi_raw))
+
+# COMMAND ----------
+
+# STEP 4b - rows that look like a table row but have no column header above them (chart legends, or a table the code could not read)
+display(nohead[["Page", "Line", "Name", "How many", "Value 1", "Value 2"]])
+
+# COMMAND ----------
+
+# STEP 5 - the names that were jumbled in text mode: how does the picture read them?
+for word in ["Total", "Deflation", "Lenses", "New Rx", "Rx Merch", "Rx Visits", "Vision NPS", "Vision Units"]:
+    hit = df[df["Kind"].isin(["Table row", "No header found - check"])]; hit = hit[hit["Name"].str.replace(" ", "").str.contains(word.replace(" ", ""), case=False, regex=False)]
+    print(f"--- {word}: {len(hit)} row(s)")
+    for _, r in hit.iterrows():
+        print(f"   page {r['Page']}: {r['Name']!r}  ->  {r['Value 1']}, {r['Value 2']}  ({r['How many']} numbers)")
+        if r["Columns"]: print(f"        columns: {r['Columns']}")
+        if r["Group"]: print(f"        group:   {r['Group']}")
+        if r["Left out"]: print(f"        left out: {r['Left out']}")
+
+# COMMAND ----------
+
+# STEP 6 - save
+out = f"{OUT_DIR}/PDF_extract_OCR_{datetime.date.today().isoformat()}.xlsx"
+with pd.ExcelWriter(out, engine="openpyxl") as xl:
+    metrics.to_excel(xl, sheet_name="Table rows", index=False)
+    kpis.to_excel(xl, sheet_name="KPI cards", index=False)
+    df[~df["Kind"].isin(["Table row", "KPI card"])].to_excel(xl, sheet_name="Everything else", index=False)
 print("Saved:", out)
-plt.show()
-
-
-
-
-
-Subject: H&W Weekly Trade Report – Power BI vs Databricks validation (Week 43, as of Nov 30, 10:00 AM)
-
-Hi Team,
-
-Please find today's validation of the H&W Weekly Trade Report, Databricks dashboard vs Power BI.
-
-As of: Monday, Nov 30, 2026, 10:00 AM CST
-Week shown: Week 43 (Sat Nov 21 – Fri Nov 27, 2026, full week)
-
-Overall
-- 868 numbers compared across the 5 tabs
-- 844 match, 13 match in value with a style difference only ($ sign or Δ)
-- 11 do not match
-- Overall match: 98.7%
-
-By tab
-- Executive Summary: 108 compared, 1 no match (99.1%)
-- Sales & Volume: 158 compared, 5 no match (96.8%)
-- Category & Operations: 229 compared, 1 no match (99.6%)
-- Geography: 161 compared, 1 no match (99.4%)
-- Rx Delivery: 212 compared, 3 no match (98.6%)
-
-Numbers that do not match (Databricks vs Power BI)
-1. Executive Summary – Rx Delivery Penetration, pts vs LY (KPI card): 2.7 vs 2.81
-2. Sales & Volume – New Rx Accounts, vs LY (Week): 13.1% vs 13.3%
-3. Sales & Volume – New Rx Accounts, vs LY (MTD): 16.9% vs 17.0%
-4. Sales & Volume – New Rx Accounts, YTD Actual: 3.6M vs 3.5M (new today)
-5. Sales & Volume – New RxD Patient, MTD Actual: 170.3K vs 171.1K
-6. Sales & Volume – New RxD Patient, MTD vs LY: 26.7% vs 27.3%
-7. Category & Operations – Warranty Conversion %, vs LY: -9.8 vs -9.7 (new today)
-8. Geography – E - North, Vision Visits, vs LY: -8.7% vs -8.6% (new today)
-9. Rx Delivery – Repeat RxD Patient, YoY % (YTD): 1137.9% vs 1138.0%
-10. Rx Delivery – Funnel, Placed Orders (Week): 358.5K vs 358.4K (new today)
-11. Rx Delivery – Funnel, Placed Orders (WoW %): -10.5% vs -10.6% (new today)
-
-Pattern to note
-Items 5, 6 and 9 also differed last Monday (Nov 23) with the full-week view, and matched on Nov 24 and Nov 25. They appear to be tied to the full-week refresh.
-
-The KPI card (item 1) has differed on every validation day since Nov 16. The New Rx Accounts vs LY (Week) gap has been there since Nov 18, and is 0.2 pt today (0.1 pt earlier).
-
-Change since Nov 25
-- GMV Delivered, vs LY (MTD) matches again (82.9% on both).
-
-One value to check at the source
-Store Wage per Script shows $0.04 on both reports (vs LY -99.46%, vs LW -99.38%). It was $6.34 last week. The two reports agree, so it is not counted as a mismatch, but the value looks wrong.
-
-Note: the Rx Delivery funnel top two stages (Order Ready Session, Add to Cart) match as of 10:00 AM. Databricks still shows them as 'being validated'.
-
-The Excel with all details (one tab per report page) and the summary chart are attached.
-
-Thanks,
-Radhika
