@@ -72,10 +72,10 @@ def rows_from_lines(lines, page):
             p = split_piece(t)
             if p is None: continue
             if p[0] == "name":
-                cur = {"Page": page, "Line": n, "Name": p[1], "vals": [], "pos": [], "conf": []}; rows.append(cur); continue
+                cur = {"Page": page, "Line": n, "Name": p[1], "vals": [], "pos": [], "conf": [], "name_end": x + w / 2}; rows.append(cur); continue
             vals = p[2] if p[0] == "both" else p[1]
             if p[0] == "both":
-                cur = {"Page": page, "Line": n, "Name": p[1], "vals": [], "pos": [], "conf": []}; rows.append(cur)
+                cur = {"Page": page, "Line": n, "Name": p[1], "vals": [], "pos": [], "conf": [], "name_end": x + w / 2}; rows.append(cur)
                 pos = [None] * len(vals)                                   # numbers glued to a name: position unknown, always kept
             else:
                 if cur is None:
@@ -125,13 +125,14 @@ def use_headers(rows, lines):
             groups.append(cur)
             cover = lambda grp: sum(any(above(h, p) for h in grp) for p in known)
             best = max(groups, key=cover)
-            if len(best) >= 2 and cover(best) * 2 >= len(known): cands.append((cover(best), m, best, g))
+            if len(best) >= 2 and cover(best) >= 2: cands.append((cover(best), m, best, g))
         if not cands: continue
         cov, m, best, g = max(cands, key=lambda c: c[1])              # the nearest header line above the row
         lo = min(h[0] - h[1] / 2 for h in best) - 0.5 * g
         hi = max(h[0] + h[1] / 2 for h in best) + 0.5 * g
         keep, cols, out = [], [], []
         for k, (v, p) in enumerate(zip(r["vals"], r["pos"])):
+            if p and p[0] < lo and p[0] > r.get("name_end", 1e9): keep.append(k); cols.append("(header not read)"); continue
             if p and not (lo <= p[0] <= hi): out.append(v); continue
             keep.append(k); cols.append(min(best, key=lambda h: abs(h[0] - p[0]))[2] if p else "?")
         for m2 in (m - 1, m - 2):                                           # the header line above: Week / MTD / YTD, or division names
@@ -146,6 +147,11 @@ def use_headers(rows, lines):
     return rows
 
 VALNAME = re.compile(rf"^((?:{ONE})(?:\s*(?:Δ|pts))?)\s+([A-Za-z].*)$")          # '-0.9% vs LY'  ->  value, label
+def vs_label(t):
+    """'vs LY', 'VSLY', '1vs Plan', 'pts vs LW' -> 'vs LY', 'vs LY', 'vs Plan', 'pts vs LW'. Anything else -> None."""
+    m = re.search(r"(?i)(pts\s+)?vs\s*\.?\s*([A-Za-z]+)", t or "")
+    if not m or m.start() > 2: return None
+    return ("pts " if m.group(1) else "") + "vs " + m.group(2)
 def _clean(t):
     t = t.replace("−", "-").replace("–", "-").strip(" ▲▼↑↓")
     return re.sub(r"(-?\d+\.\d+)\s?[AΔ△∆±]+(?=\s|$)", r"\1 Δ", t)
@@ -172,26 +178,25 @@ def kpi_cards(lines, page):
         near = lambda x: min(hit, key=lambda i: abs(words[i][0] - x))
         subs, last = {i: [] for i in hit}, vline
         for n in range(vline, min(vline + 3, len(lines)) + 1):
-            has_vs = any(VALNAME.match(_clean(t)) or re.match(r"(pts\s+)?vs\b", _clean(t), re.I) for x, w, t, s in lines[n - 1])
+            has_vs = any(VALNAME.match(_clean(t)) or vs_label(_clean(t)) for x, w, t, s in lines[n - 1])
             ln, k, got = lines[n - 1], 0, False
             main_x = {hit[i][0] for i in hit} if n == vline else set()
             while k < len(ln):
                 x, w, t, s = ln[k]; t2 = _clean(t); p = split_piece(t); k += 1
                 vm = VALNAME.match(t2)
-                if vm: subs[near(x)].append((vm.group(2).strip(), vm.group(1).strip(), s)); got = True                 # '-0.9% vs LY'
+                if vm: subs[near(x)].append((vs_label(vm.group(2)) or vm.group(2).strip(), vm.group(1).strip(), s)); got = True   # '-0.9% vs LY'
                 elif p and p[0] == "both" and len(p[2]) == 1: subs[near(x)].append((p[1], p[2][0], s)); got = True      # 'Excl. Rx AUR Deflation 9.8%'
                 elif p and p[0] == "vals" and len(p[1]) == 1 and x not in main_x:
                     nxt = _clean(ln[k][2]) if k < len(ln) else ""
                     prv = next((q for q in reversed(ln[:k - 1]) if (split_piece(q[2]) or ("",))[0] == "name" and near(q[0]) == near(x)), None)
-                    if re.match(r"(vs|pts)\b", nxt, re.I): subs[near(x)].append((nxt, p[1][0], s)); k += 1; got = True   # '-0.9%'  'vs LY'
+                    if vs_label(nxt): subs[near(x)].append((vs_label(nxt), p[1][0], s)); k += 1; got = True               # '-0.9%'  'VSLY'
                     else:
                         if prv is None and n == vline + 1 and not has_vs:                                                      # label sits one line up, in the same card
                             prv = next((q for q in lines[vline - 1] if (split_piece(q[2]) or ("",))[0] == "name" and near(q[0]) == near(x)), None)
                         if prv and not re.fullmatch(r"\d{1,2}", p[1][0]): subs[near(x)].append((_clean(prv[2]), p[1][0], s)); got = True   # 'Excl. Rx AUR Deflation'  '9.8%'
             if got or n == vline: last = n
             if n > vline and has_vs: break
-        VS = re.compile(r"^(?:pts\s+)?vs\b", re.I)
-        if sum(bool(VS.match(lab)) for i in hit for lab, v, s in subs[i]) < 2: continue      # no 'number vs LY' lines under it -> a table, not cards
+        if sum(bool(vs_label(lab)) for i in hit for lab, v, s in subs[i]) < 2: continue      # no 'number vs LY' lines under it -> a table, not cards
         for i in sorted(hit):
             cards.append({"Page": page, "Line": m, "Name": words[i][2], "Kind": "KPI card", "Group": "", "Left out": "",
                           "Columns": " | ".join(["Value"] + [lab for lab, v, s in subs[i]]),
@@ -203,7 +208,7 @@ def kpi_cards(lines, page):
 # COMMAND ----------
 
 # STEP 3 - read every page as a picture
-print("Code version 10: tables with column headers + KPI cards")
+print("Code version 11: tables with column headers + KPI cards")
 import pypdfium2 as pdfium
 from rapidocr_onnxruntime import RapidOCR
 ocr, doc, SCALE = RapidOCR(), pdfium.PdfDocument(PDF_PATH), 3
@@ -219,7 +224,7 @@ for i in range(len(doc)):
     rows += [r for r in page_rows if r["Line"] not in used] + cards          # the lines of a KPI block are read as cards, not as rows
 width = max((len(r["vals"]) for r in rows), default=0)
 for r in rows:
-    v, c = r.pop("vals"), r.pop("conf"); r.pop("pos")
+    v, c = r.pop("vals"), r.pop("conf"); r.pop("pos"); r.pop("name_end", None)
     r["How many"] = len(v); r["Lowest confidence"] = round(min(c), 2) if c else None
     one_letter = bool(r["Name"]) and re.fullmatch(r"[A-Za-z]\s?\d*", r["Name"].strip()) is not None    # map labels like 'R 52' or 'R56' are not metrics
     named = bool(r["Name"]) and len(v) >= 2 and not one_letter
@@ -250,6 +255,15 @@ print("Raw text of the KPI lines, for checking:"); print("\n".join(kpi_raw))
 
 # STEP 4b - rows that look like a table row but have no column header above them (chart legends, or a table the code could not read)
 display(nohead[["Page", "Line", "Name", "How many", "Value 1", "Value 2"]])
+
+# COMMAND ----------
+
+# STEP 4c - for every row with no header found: the row's own line and the lines above it, with positions (this shows why)
+for _, r in nohead.head(6).iterrows():
+    L = all_lines[int(r["Page"]) - 1]; n = int(r["Line"])
+    print(f"=== page {r['Page']}  row '{r['Name']}'")
+    for k in range(max(1, n - 4), n + 1):
+        print(f"   line {k}: " + "   ".join(f"[x={x:.0f} w={w:.0f}] {t}" for x, w, t, s in L[k - 1]))
 
 # COMMAND ----------
 
