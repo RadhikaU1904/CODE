@@ -175,9 +175,13 @@ def _multi(tok):
             out += re.findall(rf"{UNITV}|-?\$?\d[\d,]*\.?\d*$", part)
         else: return None
     return [v for v in out if v]
+def fix_o(t):
+    """the picture-reader sometimes reads a zero as the letter o: '$o' is '$0', '1o.5%' is '10.5%'"""
+    t = re.sub(r"(?<![A-Za-z0-9])(-?\$)[oO](?=[\d.,KMB%]*(?:\s|$))", r"\g<1>0", t)
+    return re.sub(r"(?<=\d)[oO](?=[\d.,%])|(?<=[\d.,])[oO](?=\d)", "0", t)
 def split_piece(t):
     """one piece of text read from the picture -> [('val', x) / ('name', x), ...] in reading order"""
-    toks = t.split()
+    toks = fix_o(t).split()
     a, pre = 0, []
     while a < len(toks) and _multi(toks[a]) is not None: pre += _multi(toks[a]); a += 1
     b, suf = len(toks), []
@@ -308,7 +312,7 @@ def compare(dbx_rows, dbx_page1_lines, pbi_rows, pbi_pages):
                             if j not in used_d and r["page"] == dp and len(r["vals"]) >= n]
                     if cand and max(cand)[0] >= max(3, -(-n * 6 // 10)):
                         dc = [(0, 0, max(cand)[1])]; d = dbx_rows[dc[0][2]]; found_by_values = "Databricks"
-                if d and best is None:
+                if d and (best is None or (best[0][0] == 0 and n >= 3)):   # nothing found, or the row found by name agrees on no number at all
                     for j, r in enumerate(pbi_rows):
                         if j in used_p or r["page"] != pp: continue
                         pv = [v for v in r["vals"] if v != "NA"] if present else r["vals"]
