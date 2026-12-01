@@ -252,6 +252,24 @@ def verdict(d, p, conf=1.0):
     if num(d) == num(p): return ("Match – style only" if p.endswith("pts") else "Match"), ""
     if conf < LOW_CONF: return CHECK, f"Databricks value was read from the picture with low confidence ({conf:.2f})."
     return "No match", ""
+def vkind(v): return "%" if str(v).endswith("%") else "$" if "$" in str(v) else "n"
+def place_blanks(short, full):
+    """A Power BI row with one or two empty cells has fewer numbers than columns. Work out where the empty cells are:
+       try every place for them and keep the one where the most numbers agree with the Databricks row, then the most
+       number types agree (%, $, plain). Returns (row with "" in the empty cells, positions the code is not sure about)."""
+    from itertools import combinations
+    n, k = len(full), len(full) - len(short)
+    tries = []
+    for gaps in combinations(range(n), k):
+        it = iter(short); row = ["" if i in gaps else next(it) for i in range(n)]
+        same = sum(num(a) == num(b) for a, b in zip(row, full) if a)
+        kinds = sum(vkind(a) == vkind(b) for a, b in zip(row, full) if a)
+        tries.append(((same, kinds), row))
+    tries.sort(key=lambda t: t[0], reverse=True)
+    top = [row for sc, row in tries if sc == tries[0][0]]
+    unsure = {i for i in range(n) if len({r[i] for r in top}) > 1}
+    return top[0], unsure
+
 def dbx_name_ok(k, names):
     cs = [raw(n) for n in names]
     if k in cs: return 2
@@ -297,13 +315,27 @@ def compare(dbx_rows, dbx_page1_lines, pbi_rows, pbi_pages):
                         for o in range(len(pv) - n + 1):
                             sc = sum(num(a) == num(b) for a, b in zip(d["vals"], pv[o:o + n]))
                             if sc >= max(3, -(-n * 6 // 10)) and (best is None or sc > best[0][0]): best = ((sc, 0), j, pv[o:o + n]); found_by_values = True
+                unsure, gap_note = set(), ""
+                if d and best is None:                     # a Power BI row with one or two empty cells: same name, fewer numbers
+                    for j, r in enumerate(pbi_rows):
+                        if j in used_p or r["page"] != pp or not pbi_kind(r["key"], names): continue
+                        pv = [v for v in r["vals"] if v != "NA"] if present else r["vals"]
+                        if n - 2 <= len(pv) < n and n >= 3:
+                            row_p, unsure = place_blanks(pv, d["vals"][:n])
+                            best = ((0, 0), j, row_p)
+                            gap_note = "Power BI shows an empty cell in this row; its place was worked out from the other cells."
+                            break
                 if d: used_d.add(min(dc)[2])
                 if best: used_p.add(best[1])
                 for q, ci in enumerate(idx):
                     dv, pv = (d["vals"][q] if d else ""), (best[2][q] if best else "")
+                    if d and best and q in unsure:
+                        emit(table, label, cols[ci], dv, pv, CHECK, "Power BI row has an empty cell and its place is not certain."); continue
+                    if d and best and gap_note and pv == "":
+                        emit(table, label, cols[ci], dv, "(blank)", "Match" if dv in ("", "NA") else "No match", "Power BI shows this cell empty."); continue
                     if d and best:
                         st, note = verdict(dv, pv, d["conf"][q])
-                        emit(table, label, cols[ci], dv, pv, st, note or ((f"Row name is unreadable in the {found_by_values if isinstance(found_by_values, str) else 'Power BI'} PDF; row found by its values." if found_by_values else "")))
+                        emit(table, label, cols[ci], dv, pv, st, note or (gap_note if st != "Match" else "") or ((f"Row name is unreadable in the {found_by_values if isinstance(found_by_values, str) else 'Power BI'} PDF; row found by its values." if found_by_values else "")))
                     else: emit(table, label, cols[ci], dv, pv, CHECK, "Row not readable in the " + ("Databricks" if not d else "Power BI") + " PDF.")
             else:   # geo: 7 business units x 2 columns, different order in the two reports
                 dc = [(-dbx_name_ok(r["key"], names), j) for j, r in enumerate(dbx_rows) if j not in used_d and r["page"] == dp and dbx_name_ok(r["key"], names) and len(r["vals"]) >= 14]
