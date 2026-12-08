@@ -183,6 +183,7 @@ def _multi(tok):
 def fix_o(t):
     """the picture-reader sometimes reads a zero as the letter o: '$o' is '$0', '1o.5%' is '10.5%'"""
     t = re.sub(r"(?<![A-Za-z0-9])(-?\$)[oO](?=[\d.,KMB%]*(?:\s|$))", r"\g<1>0", t)
+    t = re.sub(r"(?<![A-Za-z0-9])(-?)[S§](?=\d[\d.,]*[KMB](?:\s|$))", r"\g<1>$", t)   # '-S2.9M' is '-$2.9M'
     return re.sub(r"(?<=\d)[oO](?=[\d.,%])|(?<=[\d.,])[oO](?=\d)", "0", t)
 def split_piece(t):
     """one piece of text read from the picture -> [('val', x) / ('name', x), ...] in reading order"""
@@ -291,9 +292,12 @@ def drop_dbx_only(rows, table, n):
     out = []
     for r in rows:
         k = [i for i in skip if i < len(r["vals"])]
-        if k and len(r["vals"]) - len(k) >= n:
+        if k and len(r["vals"]) > n:                       # the row has the extra Databricks-only numbers
             keep = [i for i in range(len(r["vals"])) if i not in k]
-            r = dict(r, vals=[r["vals"][i] for i in keep], conf=[r["conf"][i] for i in keep])
+            vals, conf = [r["vals"][i] for i in keep], [r["conf"][i] for i in keep]
+            if len(vals) < n:                              # this read missed a number: leave the gap empty so the other read fills it
+                vals += [""] * (n - len(vals)); conf += [0.0] * (n - len(conf))
+            r = dict(r, vals=vals, conf=conf)
         out.append(r)
     return out
 
@@ -388,7 +392,7 @@ def compare(dbx_rows, dbx_page1_lines, pbi_rows, pbi_pages):
                         pv = p["vals"][q - m]; emit(table, label, cname, dv, pv, *verdict(dv, pv, d["conf"][di]))
     return pd.DataFrame(res)
 
-print("Rules are ready. (version: skips Databricks-only Last 4 Wks columns)")
+print("Rules are ready. (version 3: skips Databricks-only Last 4 Wks columns)")
 
 # COMMAND ----------
 # MAGIC %md
