@@ -220,6 +220,15 @@ def pieces(t, s):
             if sum(c.isalpha() for c in x) < 3 and any(c.isdigit() for c in x): out.append(("val", "?", 0.0)); continue
         out.append((kind, x, s))
     return out
+_KNOWN = None
+def is_row_name(t):
+    """True only if this text is one of the row names listed in TABLES (so headers like 'Week' never split a line)."""
+    global _KNOWN
+    if _KNOWN is None:
+        _KNOWN = {raw(n) for tb in TABLES for row in (tb[6] or []) for n in spec(row)[0]}
+    k = raw(t)
+    return bool(k) and (k in _KNOWN or any(difflib.SequenceMatcher(None, k, c).ratio() >= 0.88 for c in _KNOWN))
+
 def ocr_lines(result, gap=25):
     """OCR result of one page -> lines of (text, confidence), top to bottom, left to right.
     If two table rows sit so close that they come out as one line, the line is split again:
@@ -236,7 +245,7 @@ def ocr_lines(result, gap=25):
         nums = [x for x, y, t, s in ln if re.search(r"\d", t)]
         left = min(nums) if nums else None
         names = sorted({round(y) for x, y, t, s in ln
-                        if left is not None and x < left and re.search(r"[A-Za-z]{3}", t) and not re.search(r"\d", t)})
+                        if left is not None and x < left and is_row_name(t)})   # only real table row names, never headers or labels
         rows = []
         for y in names:                                   # row names that are clearly at different heights
             if not rows or y - rows[-1] > gap * 0.4: rows.append(y)
@@ -419,7 +428,7 @@ def compare(dbx_rows, dbx_page1_lines, pbi_rows, pbi_pages):
                         pv = p["vals"][q - m]; emit(table, label, cname, dv, pv, *verdict(dv, pv, d["conf"][di]))
     return pd.DataFrame(res)
 
-print("Rules are ready. (version 7: splits rows glued together, skips Last 4 Wks / 4-Wk Avg, alerts)")
+print("Rules are ready. (version 8: splits glued rows only at known row names, skips Last 4 Wks / 4-Wk Avg, alerts)")
 
 # COMMAND ----------
 # MAGIC %md
