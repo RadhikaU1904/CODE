@@ -43,9 +43,10 @@ M4 = ["Week", "WoW %", "YTD", "YoY %"]
 # If extra columns are ever added again, tell Venkat first, then fill this in, e.g.
 #   "Scorecard": [(8, [1, 5])]   = rows with 8 numbers: skip positions 1 and 5
 DBX_ONLY = {}
-# Rows that are only in the Databricks dashboard (kept on purpose, decided with Venkat on Dec 10).
-# Each one is reported as one "No match" line every day, so the difference stays visible.
-DBX_ONLY_ROWS = {"Pharmacy Category": ["IMZ", "Specialty"]}
+# Text on the Databricks pages that is not part of any table (titles, filters, chart legends, Executive Read).
+# The automatic "extra in Databricks" check ignores these. Add noise here after the first run - never real row names.
+EXTRA_IGNORE = ["globalfilters", "walmartweek", "weekshown", "executiveread", "bottomline", "designedby", "hover",
+                "glossary", "rxdpenetrationrxs", "comp sales12weeks", "week"]
 # (table, Databricks page, Power BI page, kind, columns, value types, rows)   row = "Name|other name@columns present"
 TABLES = [
  ("KPI cards", 1, 6, "kpi", None, None, ["H&W Merch Sales", "Vision Merch Sales", "Pharmacy Adj. Scripts", "Rx Delivery GMV", "Rx Delivery Penetration"]),
@@ -314,7 +315,6 @@ def dbx_name_ok(k, names):
     if k in cs: return 2
     return 1 if any(difflib.SequenceMatcher(None, k, c).ratio() >= 0.88 for c in cs) else 0
 
-UNCHECKED_ROWS = set()   # Databricks rows with numbers that no rule checks (possible new rows)
 LAYOUT_NOTES = set()   # filled while comparing: tables where the Databricks layout differs from Power BI
 
 def drop_dbx_only(rows, table, n):
@@ -430,27 +430,9 @@ def compare(dbx_rows, dbx_page1_lines, pbi_rows, pbi_pages):
                         emit(table, label, cname, dv, digits(dv) if ok else digits(p["name"]), "Match" if ok else CHECK, "Total sits on top of the row name in the Power BI PDF; compared on digits only.")
                     else:
                         pv = p["vals"][q - m]; emit(table, label, cname, dv, pv, *verdict(dv, pv, d["conf"][di]))
-    # rows that exist only in the Databricks PDF
-    for table, names in DBX_ONLY_ROWS.items():
-        dp = next(t[1] for t in TABLES if t[0] == table); pp = next(t[2] for t in TABLES if t[0] == table)
-        for name in names:
-            d = next((r for r in dbx_rows if r["page"] == dp and dbx_name_ok(r["key"], [name])), None)
-            p = next((r for r in pbi_rows if r["page"] == pp and pbi_kind(r["key"], [name])), None)
-            if p:
-                emit(table, name, "whole row", "in Databricks", "in Power BI", "Match", "Row is now in both reports - remove it from DBX_ONLY_ROWS and add it to TABLES.")
-            elif d:
-                emit(table, name, "whole row", " | ".join(d["vals"][:5]) + " ...", "(row not in Power BI)", "No match",
-                     "Row exists only in the Databricks dashboard (added Dec 8, kept on purpose).")
-            else:
-                emit(table, name, "whole row", "(not found)", "(not in Power BI)", "Match", "Row is no longer in either report.")
-    # any other Databricks row with a full set of numbers that no rule checked
-    used_names = {raw(n) for tb in TABLES for row in (tb[6] or []) for n in spec(row)[0]} | {raw(n) for v in DBX_ONLY_ROWS.values() for n in v}
-    for r in dbx_rows:
-        if r["page"] >= 2 and len(r["vals"]) >= 5 and len(r["key"]) >= 3 and not any(difflib.SequenceMatcher(None, r["key"], u).ratio() >= 0.8 for u in used_names):
-            UNCHECKED_ROWS.add(f"page {r['page']}: '{r['name']}' ({len(r['vals'])} numbers)")
     return pd.DataFrame(res)
 
-print("Rules are ready. (version 11: reports Databricks-only rows IMZ and Specialty, lists unchecked rows)")
+print("Rules are ready. (version 12: finds rows/columns that are in Databricks but not in Power BI automatically)")
 
 # COMMAND ----------
 # MAGIC %md
@@ -505,6 +487,36 @@ from zoneinfo import ZoneInfo
 now = dt.datetime.now(ZoneInfo(TIMEZONE)); TODAY = now.strftime("%Y-%m-%d")
 TAB_NAMES = {1: "Executive Summary", 2: "Sales & Volume", 3: "Category & Operations", 4: "Geography", 5: "Rx Delivery"}   # Databricks PDF page -> tab
 res["tab"] = res["table"].map({t[0]: TAB_NAMES[t[1]] for t in TABLES})
+
+# ---- AUTOMATIC: what is in Databricks but not in Power BI (no names listed anywhere) ----
+# Rows   : a name followed by 3+ numbers whose name does not appear on the matching Power BI page -> one "No match" line each
+# Labels : column headers / words that do not appear on the matching Power BI page -> listed, and an alert (possible new column)
+PBI_OF = {t[1]: t[2] for t in TABLES}                       # Databricks page -> Power BI page
+PBI_TEXT = {p: raw(t) for p, t in enumerate(pbi_pages, 1)}
+IGN = [raw(x) for x in EXTRA_IGNORE]
+def on_pbi(key, dpage):
+    text = PBI_TEXT.get(PBI_OF.get(dpage), "")
+    if not key or key in text: return True
+    n = len(key)
+    return any(difflib.SequenceMatcher(None, key, text[i:i + n]).ratio() >= 0.85 for i in range(0, max(1, len(text) - n + 1), 2))
+extra_rows, extra_labels = {}, {}
+for pg, lines in enumerate(reads[3], 1):
+    if pg not in PBI_OF: continue
+    for ln in lines:
+        nvals = sum(1 for t, s in ln for kind, x, cf in pieces(t, s) if kind == "val")
+        for t, s in ln:
+            k = raw(t)
+            if len(k) < 3 or re.fullmatch(r"[-+$▲▼Δ\s\d.,%KMB()]+", t) or any(i and i in k for i in IGN) or on_pbi(k, pg): continue
+            if nvals >= 3 and ln[0][0] == t: extra_rows[(pg, k)] = (t, nvals)
+            else: extra_labels[(pg, k)] = t
+for (pg, k), (name, nv) in sorted(extra_rows.items()):
+    res.loc[len(res)] = {"table": "Extra in Databricks", "row": name, "column": "whole row", "Databricks": f"row with {nv} numbers",
+                         "Power BI": "(row not in Power BI)", "Match?": "No match",
+                         "Note": "This row is in the Databricks dashboard but not in Power BI.", "tab": TAB_NAMES[pg]}
+print(f"Extra rows in Databricks (not in Power BI): {len(extra_rows)}")
+for (pg, k), (name, nv) in sorted(extra_rows.items()): print(f"   - {TAB_NAMES[pg]}: {name} ({nv} numbers)")
+print(f"Extra words/headers in Databricks (not in Power BI): {len(extra_labels)}")
+for (pg, k), t in sorted(extra_labels.items()): print(f"   - {TAB_NAMES[pg]}: {t}")
 m = re.search(r"Last Updated\s*:?\s*([0-9/]+\s+[0-9:]+\s*[AP]M)", " ".join(pbi_pages)); PBI_TIME = m.group(1) if m else "not found in the PDF"
 wk = next((t for ln in reads[3][0] for t, s in ln if "WEEKSHOWN" in t.upper().replace(" ", "")), "")
 WEEK = re.sub(r"(?i)week\s*shown\s*:?\s*", "", wk).strip() or "week not read"
@@ -539,9 +551,6 @@ for tab, row in by_tab.iterrows():
         ALERTS.append(f"{tab}: only {ok / tot_tab * 100:.0f}% match. A layout change or a date gap on this tab is likely.")
 # c) the Databricks dashboard has columns Power BI does not have
 for note in sorted(LAYOUT_NOTES): ALERTS.append("Layout: " + note + ". Tell Venkat before changing anything.")
-if UNCHECKED_ROWS:
-    print("Databricks rows that no rule checks (look at them - a new row may have been added):")
-    for u in sorted(UNCHECKED_ROWS): print("   -", u)
 if ALERTS:
     print("\n" + "!" * 70 + "\nALERT - do not send today's results yet:")
     for a in ALERTS: print(" -", a)
@@ -629,6 +638,10 @@ L += [f"Subject: {REPORT} Validation | Power BI vs Databricks | {WEEK} ({now.str
      f"- {n['Match']} Matches", f"- {n['Match – style only']} Style/formatting differences only", f"- {n['No match']} Mismatches", f"- {n[CHECK]} to check manually", ""]
 mm = res[res["Match?"] == "No match"].to_dict("records")
 L += (["Mismatches:"] + [f"- {r['tab']}: {r['row']} – {r['column']} ({r['Databricks']} vs {r['Power BI']})" for r in mm]) if mm else ["No mismatches today."]
+if extra_rows or extra_labels:
+    L += ["", "New in the Databricks dashboard (not in Power BI):"]
+    L += [f"- {TAB_NAMES[pg]}: row '{name}'" for (pg, k), (name, nv) in sorted(extra_rows.items())]
+    L += [f"- {TAB_NAMES[pg]}: column/header '{t}'" for (pg, k), t in sorted(extra_labels.items())]
 L += ["", "The attached Excel has the detailed results by tab.", "", "Thanks,"]
 EMAIL = "\n".join(L); print(EMAIL)
 _ = open(os.path.join(OUT_DIR, f"Validation_email_{TODAY}.txt"), "w", encoding="utf-8").write(EMAIL)
