@@ -325,8 +325,11 @@ def drop_dbx_only(rows, table, n):
         L = len(r["vals"])
         if L > n:
             best = min(layouts, key=lambda t: (abs(t[0] - L), -t[0]))
-            LAYOUT_NOTES.add(f"{table}: Databricks rows have extra columns ({L} numbers, Power BI has {n})"
-                             + ("" if best[0] == L else " - this column layout is NEW, the rules may need an update"))
+            if abs(best[0] - L) > 1:
+                # extra numbers that do not fit a known extra-column layout are chart labels or text on the same line:
+                # keep the row as it is (the first numbers are the table), skip nothing
+                out.append(r); continue
+            LAYOUT_NOTES.add(f"{table}: Databricks rows have extra columns ({L} numbers, Power BI has {n}) - same as the Dec 8/9 layout")
             skip = best[1]
             k = [i for i in skip if i < L]
             keep = [i for i in range(L) if i not in k]
@@ -428,7 +431,7 @@ def compare(dbx_rows, dbx_page1_lines, pbi_rows, pbi_pages):
                         pv = p["vals"][q - m]; emit(table, label, cname, dv, pv, *verdict(dv, pv, d["conf"][di]))
     return pd.DataFrame(res)
 
-print("Rules are ready. (version 8: splits glued rows only at known row names, skips Last 4 Wks / 4-Wk Avg, alerts)")
+print("Rules are ready. (version 9: extra-column skip only when the row really has that layout)")
 
 # COMMAND ----------
 # MAGIC %md
