@@ -432,7 +432,7 @@ def compare(dbx_rows, dbx_page1_lines, pbi_rows, pbi_pages):
                         pv = p["vals"][q - m]; emit(table, label, cname, dv, pv, *verdict(dv, pv, d["conf"][di]))
     return pd.DataFrame(res)
 
-print("Rules are ready. (version 13: finds new table rows in Databricks automatically; ignores headers, map tiles, renamed rows)")
+print("Rules are ready. (version 15: new rows/columns in email and chart, mismatch size summary)")
 
 # COMMAND ----------
 # MAGIC %md
@@ -512,6 +512,20 @@ for pg, lines in enumerate(reads[3], 1):
         if re.fullmatch(r"r\d{1,3}", k) or re.match(r"(wk|week|page)\d", k): continue   # map tiles, chart week labels, page numbers
         if any(i and i in k for i in IGN) or known_row(k) or on_pbi(k, pg): continue
         extra_rows[(pg, k)] = (name, nvals)
+extra_cols = {}                              # table -> number of extra columns in Databricks
+_d_rows = dbx_rows_from_lines(reads[3])
+for table, dp, pp, kind, cols, types, rows in TABLES:
+    if kind != "plain" or not cols: continue
+    extras = []
+    for row in rows:
+        names, present = spec(row); n = len(present or cols)
+        d = next((r for r in _d_rows if r["page"] == dp and dbx_name_ok(r["key"], names)), None)
+        if d: extras.append(len(d["vals"]) - n)
+    # chart labels next to a table give each row a different count; a real new column adds the SAME count to every row
+    if len(extras) >= 3 and len(set(extras)) == 1 and extras[0] > 0:
+        extra_cols[table] = (TAB_NAMES[dp], extras[0])
+print(f"Extra columns in Databricks (not in Power BI): {len(extra_cols)}")
+for t, (tab, k) in extra_cols.items(): print(f"   - {tab}: {t} table has {k} extra column(s)")
 for (pg, k), (name, nv) in sorted(extra_rows.items()):
     res.loc[len(res)] = {"table": "Extra in Databricks", "row": name, "column": "whole row", "Databricks": f"row with {nv} numbers",
                          "Power BI": "(row not in Power BI)", "Match?": "No match",
@@ -625,6 +639,9 @@ fig.legend(handles=[Patch(color=c, label=l) for c, l in zip(COL, ORDER)], loc="l
 fig.text(0.03, 0.93, f"{REPORT} (Power BI vs Databricks)", fontsize=20, fontweight="bold", color=INK)
 fig.text(0.03, 0.875, f"As of {now.strftime('%b %d, %Y %I:%M %p')}  ·  {WEEK}  ·  Power BI updated {PBI_TIME}", fontsize=11, color=MUTED)
 fig.text(0.03, 0.03, "Automated PDF vs PDF check of tables and KPI cards. Charts and maps are not included.", fontsize=10, color=MUTED)
+_new = [f"{TAB_NAMES[pg]}: row {name}" for (pg, k), (name, nv) in sorted(extra_rows.items())] + [f"{tab}: {t} +{k} column(s)" for t, (tab, k) in extra_cols.items()]
+fig.text(0.03, 0.065, ("New in Databricks (not in Power BI):  " + "  ·  ".join(_new)) if _new else "New in Databricks (not in Power BI):  none",
+         fontsize=10, color=("#B42318" if _new else MUTED), fontweight=("bold" if _new else "normal"))
 PNG = os.path.join(OUT_DIR, f"Validation_chart_{TODAY}.png"); plt.savefig(PNG, dpi=140); plt.show(); print("Chart saved:", PNG)
 
 # COMMAND ----------
@@ -639,11 +656,33 @@ L += [f"Subject: {REPORT} Validation | Power BI vs Databricks | {WEEK} ({now.str
      f"Overall, {PCT:.1f}% of metrics are aligned, with {total} metrics compared (tables and KPI cards):", "",
      f"- {n['Match']} Matches", f"- {n['Match – style only']} Style/formatting differences only", f"- {n['No match']} Mismatches", f"- {n[CHECK]} to check manually", ""]
 mm = res[res["Match?"] == "No match"].to_dict("records")
+
+# ---- automatic summary of how big the mismatches are ----
+def _val(v):
+    t = str(v).replace(",", "").replace("Δ", "").replace("pts", "").strip()
+    m = re.search(r"(-?)\$?(\d+(?:\.\d+)?)\s*([KMB%]?)", t)
+    if not m: return None, None
+    x = float(m.group(2)) * (-1 if m.group(1) else 1)
+    unit = m.group(3) or ("$" if "$" in t else "pts")
+    return x * {"K": 1e3, "M": 1e6, "B": 1e9}.get(unit, 1), ("%" if unit == "%" else "pts" if unit == "pts" else "amt")
+def size_group(r):
+    if r["Power BI"] in ("(row not in Power BI)",) or r["column"] == "whole row": return "Row only in Databricks"
+    (a, ua), (b, ub) = _val(r["Databricks"]), _val(r["Power BI"])
+    if a is None or b is None or ua != ub: return "Different format - check by eye"
+    if ua in ("%", "pts"):
+        d = abs(a - b)
+        return "Rounding level (0.1-0.2 pts)" if d <= 0.25 else "Small (0.3-1.0 pts)" if d <= 1.0 else "Large (over 1 pt)"
+    rel = abs(a - b) / max(abs(a), abs(b), 1e-9) * 100
+    return "Rounding level (under 0.5%)" if rel < 0.5 else "Small (0.5-1%)" if rel <= 1 else "Large (over 1%)"
+SIZE = pd.Series([size_group(r) for r in mm], dtype=object).value_counts() if mm else pd.Series(dtype=int)
+SUMMARY_LINES = [f"- {k}: {v}" for k, v in SIZE.items()]
+print("Mismatch size summary:"); print("\n".join(SUMMARY_LINES) or "- none")
+L += (["How big the mismatches are:"] + SUMMARY_LINES + [""]) if mm else []
 L += (["Mismatches:"] + [f"- {r['tab']}: {r['row']} – {r['column']} ({r['Databricks']} vs {r['Power BI']})" for r in mm]) if mm else ["No mismatches today."]
-if extra_rows or extra_labels:
+if extra_rows or extra_cols:
     L += ["", "New in the Databricks dashboard (not in Power BI):"]
     L += [f"- {TAB_NAMES[pg]}: row '{name}'" for (pg, k), (name, nv) in sorted(extra_rows.items())]
-    L += [f"- {TAB_NAMES[pg]}: column/header '{t}'" for (pg, k), t in sorted(extra_labels.items())]
+    L += [f"- {tab}: {t} table has {k} extra column(s)" for t, (tab, k) in extra_cols.items()]
 L += ["", "The attached Excel has the detailed results by tab.", "", "Thanks,"]
 EMAIL = "\n".join(L); print(EMAIL)
 _ = open(os.path.join(OUT_DIR, f"Validation_email_{TODAY}.txt"), "w", encoding="utf-8").write(EMAIL)
