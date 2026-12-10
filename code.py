@@ -39,9 +39,13 @@ C15 = [f"{c} ({p})" for p in ("Week", "MTD", "YTD") for c in C5]
 M4 = ["Week", "WoW %", "YTD", "YoY %"]
 # Columns that exist only in the Databricks PDF (positions in the Databricks row, counted from 0). Skipped before comparing.
 # Applied only when the Databricks row really has those extra numbers, so the old layout still works.
-DBX_ONLY = {"Scorecard": [1, 5],                         # "Last 4 Wks" under Comp % and under vs Plan
-            "Pharmacy Category": [5, 6, 7, 8, 9],        # "Last 4 Wks" block (5 columns) between Week and MTD
-            "Vision Category": [5, 6, 7, 8, 9]}
+DBX_ONLY = {   # table: [(numbers in a full Databricks row, positions to skip), ...]  - the layout closest to the row's length is used
+    "Scorecard":         [(8, [1, 5]),                      # Dec 8: "Last 4 Wks" under Comp % and under vs Plan
+                          (9, [1, 5, 8])],                  # Dec 9: + "vs Avg" (4-Wk Avg) at the end
+    "Pharmacy Category": [(20, list(range(5, 10))),         # Dec 8: Week | Last 4 Wks(5) | MTD | YTD
+                          (24, list(range(5, 14)))],        # Dec 9: Week | 4-Wk Avg(4) | Last 4 Wks(5) | MTD | YTD
+    "Vision Category":   [(20, list(range(5, 10))),
+                          (24, list(range(5, 14)))]}
 # (table, Databricks page, Power BI page, kind, columns, value types, rows)   row = "Name|other name@columns present"
 TABLES = [
  ("KPI cards", 1, 6, "kpi", None, None, ["H&W Merch Sales", "Vision Merch Sales", "Pharmacy Adj. Scripts", "Rx Delivery GMV", "Rx Delivery Penetration"]),
@@ -217,15 +221,31 @@ def pieces(t, s):
         out.append((kind, x, s))
     return out
 def ocr_lines(result, gap=25):
-    """OCR result of one page -> lines of (text, confidence), top to bottom, left to right"""
+    """OCR result of one page -> lines of (text, confidence), top to bottom, left to right.
+    If two table rows sit so close that they come out as one line, the line is split again:
+    each row name at the left keeps the pieces that are nearest to its own height."""
     items = sorted((sum(p[1] for p in b) / 4, sum(p[0] for p in b) / 4, t, float(s)) for b, t, s in (result or []))
     lines, cur, last = [], [], None
     for y, x, t, s in items:
         if last is not None and y - last > gap:
             lines.append(cur); cur = []
-        cur.append((x, t, s)); last = y
+        cur.append((x, y, t, s)); last = y
     if cur: lines.append(cur)
-    return [[(t, s) for x, t, s in sorted(ln)] for ln in lines]
+    out = []
+    for ln in lines:
+        nums = [x for x, y, t, s in ln if re.search(r"\d", t)]
+        left = min(nums) if nums else None
+        names = sorted({round(y) for x, y, t, s in ln
+                        if left is not None and x < left and re.search(r"[A-Za-z]{3}", t) and not re.search(r"\d", t)})
+        rows = []
+        for y in names:                                   # row names that are clearly at different heights
+            if not rows or y - rows[-1] > gap * 0.4: rows.append(y)
+        if len(rows) < 2:
+            out.append([(t, s) for x, y, t, s in sorted(ln)]); continue
+        parts = {r: [] for r in rows}
+        for x, y, t, s in ln: parts[min(rows, key=lambda r: abs(r - y))].append((x, t, s))
+        for r in rows: out.append([(t, s) for x, t, s in sorted(parts[r])])
+    return out
 def dbx_rows_from_lines(pages_lines):
     out = []
     for p, lines in enumerate(pages_lines, 1):
@@ -285,15 +305,22 @@ def dbx_name_ok(k, names):
     if k in cs: return 2
     return 1 if any(difflib.SequenceMatcher(None, k, c).ratio() >= 0.88 for c in cs) else 0
 
+LAYOUT_NOTES = set()   # filled while comparing: tables where the Databricks layout differs from Power BI
+
 def drop_dbx_only(rows, table, n):
-    """Return the Databricks rows with Databricks-only columns removed (only rows long enough to have them)."""
-    skip = DBX_ONLY.get(table)
-    if not skip: return rows
+    """Return the Databricks rows with Databricks-only columns removed (only rows that have more numbers than Power BI)."""
+    layouts = DBX_ONLY.get(table)
+    if not layouts: return rows
     out = []
     for r in rows:
-        k = [i for i in skip if i < len(r["vals"])]
-        if k and len(r["vals"]) > n:                       # the row has the extra Databricks-only numbers
-            keep = [i for i in range(len(r["vals"])) if i not in k]
+        L = len(r["vals"])
+        if L > n:
+            best = min(layouts, key=lambda t: (abs(t[0] - L), -t[0]))
+            LAYOUT_NOTES.add(f"{table}: Databricks rows have extra columns ({L} numbers, Power BI has {n})"
+                             + ("" if best[0] == L else " - this column layout is NEW, the rules may need an update"))
+            skip = best[1]
+            k = [i for i in skip if i < L]
+            keep = [i for i in range(L) if i not in k]
             vals, conf = [r["vals"][i] for i in keep], [r["conf"][i] for i in keep]
             if len(vals) < n:                              # this read missed a number: leave the gap empty so the other read fills it
                 vals += [""] * (n - len(vals)); conf += [0.0] * (n - len(conf))
@@ -392,7 +419,7 @@ def compare(dbx_rows, dbx_page1_lines, pbi_rows, pbi_pages):
                         pv = p["vals"][q - m]; emit(table, label, cname, dv, pv, *verdict(dv, pv, d["conf"][di]))
     return pd.DataFrame(res)
 
-print("Rules are ready. (version 3: skips Databricks-only Last 4 Wks columns)")
+print("Rules are ready. (version 7: splits rows glued together, skips Last 4 Wks / 4-Wk Avg, alerts)")
 
 # COMMAND ----------
 # MAGIC %md
@@ -457,6 +484,36 @@ PCT = (n["Match"] + n["Match – style only"]) / max(read, 1) * 100
 print("Power BI last updated:", PBI_TIME, "| Week on the Databricks PDF:", WEEK)
 print(f"{PCT:.1f}% the same (of the {read} cells read on both sides)  |  " + "  |  ".join(f"{k}: {v}" for k, v in n.items()))
 by_tab = res.groupby("tab")["Match?"].value_counts().unstack(fill_value=0).reindex(index=list(TAB_NAMES.values()), columns=ORDER, fill_value=0)
+
+# ---- ALERTS: stop before anything is sent when the result does not look like a normal day ----
+ALERTS = []
+# a) same days? compare the H&W Merch Sales KPI card. On a normal day both show the same number;
+#    if one report is missing a day, they differ a lot (Dec 9: $588.9M vs $416.0M).
+def money(v):
+    m = re.search(r"(-?)\$?([\d.]+)\s*([KMB])", str(v))
+    return (-1 if m.group(1) else 1) * float(m.group(2)) * {"K": 1e3, "M": 1e6, "B": 1e9}[m.group(3)] if m else None
+k = res[(res["table"] == "KPI cards") & (res["row"] == "H&W Merch Sales") & (res["column"] == "Actual")]
+if len(k):
+    d, p = money(k.iloc[0]["Databricks"]), money(k.iloc[0]["Power BI"])
+    if d and p and abs(d - p) / max(abs(d), abs(p)) > 0.05:
+        ALERTS.append(f"H&W Merch Sales differs by {abs(d - p) / max(abs(d), abs(p)) * 100:.0f}% (Databricks {k.iloc[0]['Databricks']}, Power BI {k.iloc[0]['Power BI']}). "
+                      "The two reports are probably not on the same days - check the refresh time on both.")
+# b) too many mismatches overall, or one tab much worse than usual
+NOMATCH_LIMIT, TAB_LIMIT = 0.05, 80.0          # normal days: about 1-3% no match, every tab above 95%
+if n["No match"] / max(total, 1) > NOMATCH_LIMIT:
+    ALERTS.append(f"{n['No match']} of {total} numbers do not match ({n['No match'] / max(total, 1) * 100:.0f}%). Normal days are about 1-3%.")
+for tab, row in by_tab.iterrows():
+    tot_tab = row.sum(); ok = row["Match"] + row["Match – style only"]
+    if tot_tab and ok / tot_tab * 100 < TAB_LIMIT:
+        ALERTS.append(f"{tab}: only {ok / tot_tab * 100:.0f}% match. A layout change or a date gap on this tab is likely.")
+# c) the Databricks dashboard has columns Power BI does not have
+for note in sorted(LAYOUT_NOTES): ALERTS.append("Layout: " + note + ". Tell Venkat before changing anything.")
+if ALERTS:
+    print("\n" + "!" * 70 + "\nALERT - do not send today's results yet:")
+    for a in ALERTS: print(" -", a)
+    print("!" * 70)
+else:
+    print("No alerts: dates, layout and mismatch count look normal.")
 display(spark.createDataFrame(by_tab.reset_index()))
 display(spark.createDataFrame(res[res["Match?"] != "Match"].astype(str)))
 
@@ -531,7 +588,8 @@ PNG = os.path.join(OUT_DIR, f"Validation_chart_{TODAY}.png"); plt.savefig(PNG, d
 # MAGIC Copy this into your email, paste the chart, and attach the Excel.
 
 # COMMAND ----------
-L = [f"Subject: {REPORT} Validation | Power BI vs Databricks | {WEEK} ({now.strftime('%b %d, %Y')})", "", "Hi Team,", "",
+L = (["*** DO NOT SEND - ALERTS ***"] + [f"- {a}" for a in ALERTS] + [""]) if ALERTS else []
+L += [f"Subject: {REPORT} Validation | Power BI vs Databricks | {WEEK} ({now.strftime('%b %d, %Y')})", "", "Hi Team,", "",
      f"Attached is the automated PDF vs PDF validation of the {REPORT} as of {now.strftime('%b %d, %Y')}. Power BI last updated: {PBI_TIME}.", "",
      f"Overall, {PCT:.1f}% of metrics are aligned, with {total} metrics compared (tables and KPI cards):", "",
      f"- {n['Match']} Matches", f"- {n['Match – style only']} Style/formatting differences only", f"- {n['No match']} Mismatches", f"- {n[CHECK]} to check manually", ""]
