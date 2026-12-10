@@ -39,13 +39,10 @@ C15 = [f"{c} ({p})" for p in ("Week", "MTD", "YTD") for c in C5]
 M4 = ["Week", "WoW %", "YTD", "YoY %"]
 # Columns that exist only in the Databricks PDF (positions in the Databricks row, counted from 0). Skipped before comparing.
 # Applied only when the Databricks row really has those extra numbers, so the old layout still works.
-DBX_ONLY = {   # table: [(numbers in a full Databricks row, positions to skip), ...]  - the layout closest to the row's length is used
-    "Scorecard":         [(8, [1, 5]),                      # Dec 8: "Last 4 Wks" under Comp % and under vs Plan
-                          (9, [1, 5, 8])],                  # Dec 9: + "vs Avg" (4-Wk Avg) at the end
-    "Pharmacy Category": [(20, list(range(5, 10))),         # Dec 8: Week | Last 4 Wks(5) | MTD | YTD
-                          (24, list(range(5, 14)))],        # Dec 9: Week | 4-Wk Avg(4) | Last 4 Wks(5) | MTD | YTD
-    "Vision Category":   [(20, list(range(5, 10))),
-                          (24, list(range(5, 14)))]}
+# Columns that exist only in the Databricks dashboard (none since the Dec 9 revert).
+# If extra columns are ever added again, tell Venkat first, then fill this in, e.g.
+#   "Scorecard": [(8, [1, 5])]   = rows with 8 numbers: skip positions 1 and 5
+DBX_ONLY = {}
 # (table, Databricks page, Power BI page, kind, columns, value types, rows)   row = "Name|other name@columns present"
 TABLES = [
  ("KPI cards", 1, 6, "kpi", None, None, ["H&W Merch Sales", "Vision Merch Sales", "Pharmacy Adj. Scripts", "Rx Delivery GMV", "Rx Delivery Penetration"]),
@@ -431,7 +428,7 @@ def compare(dbx_rows, dbx_page1_lines, pbi_rows, pbi_pages):
                         pv = p["vals"][q - m]; emit(table, label, cname, dv, pv, *verdict(dv, pv, d["conf"][di]))
     return pd.DataFrame(res)
 
-print("Rules are ready. (version 9: extra-column skip only when the row really has that layout)")
+print("Rules are ready. (version 10: normal layout, no column skipping)")
 
 # COMMAND ----------
 # MAGIC %md
