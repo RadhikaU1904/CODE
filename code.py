@@ -432,7 +432,7 @@ def compare(dbx_rows, dbx_page1_lines, pbi_rows, pbi_pages):
                         pv = p["vals"][q - m]; emit(table, label, cname, dv, pv, *verdict(dv, pv, d["conf"][di]))
     return pd.DataFrame(res)
 
-print("Rules are ready. (version 12: finds rows/columns that are in Databricks but not in Power BI automatically)")
+print("Rules are ready. (version 13: finds new table rows in Databricks automatically; ignores headers, map tiles, renamed rows)")
 
 # COMMAND ----------
 # MAGIC %md
@@ -499,24 +499,26 @@ def on_pbi(key, dpage):
     if not key or key in text: return True
     n = len(key)
     return any(difflib.SequenceMatcher(None, key, text[i:i + n]).ratio() >= 0.85 for i in range(0, max(1, len(text) - n + 1), 2))
-extra_rows, extra_labels = {}, {}
+KNOWN_ROWS = {raw(n) for tb in TABLES for row in (tb[6] or []) for n in spec(row)[0]}   # all row names + their other names
+def known_row(k): return k in KNOWN_ROWS or any(difflib.SequenceMatcher(None, k, c).ratio() >= 0.85 for c in KNOWN_ROWS)
+extra_rows, extra_labels = {}, {}            # headers are no longer reported (too noisy); new columns show up as a tab % drop
 for pg, lines in enumerate(reads[3], 1):
     if pg not in PBI_OF: continue
     for ln in lines:
+        if not ln: continue
+        name = ln[0][0]; k = raw(name)
         nvals = sum(1 for t, s in ln for kind, x, cf in pieces(t, s) if kind == "val")
-        for t, s in ln:
-            k = raw(t)
-            if len(k) < 3 or re.fullmatch(r"[-+$▲▼Δ\s\d.,%KMB()]+", t) or any(i and i in k for i in IGN) or on_pbi(k, pg): continue
-            if nvals >= 3 and ln[0][0] == t: extra_rows[(pg, k)] = (t, nvals)
-            else: extra_labels[(pg, k)] = t
+        if nvals < 3 or len(k) < 3 or re.fullmatch(r"[-+$▲▼Δ\s\d.,%KMB()]+", name): continue
+        if re.fullmatch(r"r\d{1,3}", k) or re.match(r"(wk|week|page)\d", k): continue   # map tiles, chart week labels, page numbers
+        if any(i and i in k for i in IGN) or known_row(k) or on_pbi(k, pg): continue
+        extra_rows[(pg, k)] = (name, nvals)
 for (pg, k), (name, nv) in sorted(extra_rows.items()):
     res.loc[len(res)] = {"table": "Extra in Databricks", "row": name, "column": "whole row", "Databricks": f"row with {nv} numbers",
                          "Power BI": "(row not in Power BI)", "Match?": "No match",
                          "Note": "This row is in the Databricks dashboard but not in Power BI.", "tab": TAB_NAMES[pg]}
 print(f"Extra rows in Databricks (not in Power BI): {len(extra_rows)}")
 for (pg, k), (name, nv) in sorted(extra_rows.items()): print(f"   - {TAB_NAMES[pg]}: {name} ({nv} numbers)")
-print(f"Extra words/headers in Databricks (not in Power BI): {len(extra_labels)}")
-for (pg, k), t in sorted(extra_labels.items()): print(f"   - {TAB_NAMES[pg]}: {t}")
+
 m = re.search(r"Last Updated\s*:?\s*([0-9/]+\s+[0-9:]+\s*[AP]M)", " ".join(pbi_pages)); PBI_TIME = m.group(1) if m else "not found in the PDF"
 wk = next((t for ln in reads[3][0] for t, s in ln if "WEEKSHOWN" in t.upper().replace(" ", "")), "")
 WEEK = re.sub(r"(?i)week\s*shown\s*:?\s*", "", wk).strip() or "week not read"
