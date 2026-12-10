@@ -43,6 +43,9 @@ M4 = ["Week", "WoW %", "YTD", "YoY %"]
 # If extra columns are ever added again, tell Venkat first, then fill this in, e.g.
 #   "Scorecard": [(8, [1, 5])]   = rows with 8 numbers: skip positions 1 and 5
 DBX_ONLY = {}
+# Rows that are only in the Databricks dashboard (kept on purpose, decided with Venkat on Dec 10).
+# Each one is reported as one "No match" line every day, so the difference stays visible.
+DBX_ONLY_ROWS = {"Pharmacy Category": ["IMZ", "Specialty"]}
 # (table, Databricks page, Power BI page, kind, columns, value types, rows)   row = "Name|other name@columns present"
 TABLES = [
  ("KPI cards", 1, 6, "kpi", None, None, ["H&W Merch Sales", "Vision Merch Sales", "Pharmacy Adj. Scripts", "Rx Delivery GMV", "Rx Delivery Penetration"]),
@@ -311,6 +314,7 @@ def dbx_name_ok(k, names):
     if k in cs: return 2
     return 1 if any(difflib.SequenceMatcher(None, k, c).ratio() >= 0.88 for c in cs) else 0
 
+UNCHECKED_ROWS = set()   # Databricks rows with numbers that no rule checks (possible new rows)
 LAYOUT_NOTES = set()   # filled while comparing: tables where the Databricks layout differs from Power BI
 
 def drop_dbx_only(rows, table, n):
@@ -426,9 +430,27 @@ def compare(dbx_rows, dbx_page1_lines, pbi_rows, pbi_pages):
                         emit(table, label, cname, dv, digits(dv) if ok else digits(p["name"]), "Match" if ok else CHECK, "Total sits on top of the row name in the Power BI PDF; compared on digits only.")
                     else:
                         pv = p["vals"][q - m]; emit(table, label, cname, dv, pv, *verdict(dv, pv, d["conf"][di]))
+    # rows that exist only in the Databricks PDF
+    for table, names in DBX_ONLY_ROWS.items():
+        dp = next(t[1] for t in TABLES if t[0] == table); pp = next(t[2] for t in TABLES if t[0] == table)
+        for name in names:
+            d = next((r for r in dbx_rows if r["page"] == dp and dbx_name_ok(r["key"], [name])), None)
+            p = next((r for r in pbi_rows if r["page"] == pp and pbi_kind(r["key"], [name])), None)
+            if p:
+                emit(table, name, "whole row", "in Databricks", "in Power BI", "Match", "Row is now in both reports - remove it from DBX_ONLY_ROWS and add it to TABLES.")
+            elif d:
+                emit(table, name, "whole row", " | ".join(d["vals"][:5]) + " ...", "(row not in Power BI)", "No match",
+                     "Row exists only in the Databricks dashboard (added Dec 8, kept on purpose).")
+            else:
+                emit(table, name, "whole row", "(not found)", "(not in Power BI)", "Match", "Row is no longer in either report.")
+    # any other Databricks row with a full set of numbers that no rule checked
+    used_names = {raw(n) for tb in TABLES for row in (tb[6] or []) for n in spec(row)[0]} | {raw(n) for v in DBX_ONLY_ROWS.values() for n in v}
+    for r in dbx_rows:
+        if r["page"] >= 2 and len(r["vals"]) >= 5 and len(r["key"]) >= 3 and not any(difflib.SequenceMatcher(None, r["key"], u).ratio() >= 0.8 for u in used_names):
+            UNCHECKED_ROWS.add(f"page {r['page']}: '{r['name']}' ({len(r['vals'])} numbers)")
     return pd.DataFrame(res)
 
-print("Rules are ready. (version 10: normal layout, no column skipping)")
+print("Rules are ready. (version 11: reports Databricks-only rows IMZ and Specialty, lists unchecked rows)")
 
 # COMMAND ----------
 # MAGIC %md
@@ -517,6 +539,9 @@ for tab, row in by_tab.iterrows():
         ALERTS.append(f"{tab}: only {ok / tot_tab * 100:.0f}% match. A layout change or a date gap on this tab is likely.")
 # c) the Databricks dashboard has columns Power BI does not have
 for note in sorted(LAYOUT_NOTES): ALERTS.append("Layout: " + note + ". Tell Venkat before changing anything.")
+if UNCHECKED_ROWS:
+    print("Databricks rows that no rule checks (look at them - a new row may have been added):")
+    for u in sorted(UNCHECKED_ROWS): print("   -", u)
 if ALERTS:
     print("\n" + "!" * 70 + "\nALERT - do not send today's results yet:")
     for a in ALERTS: print(" -", a)
