@@ -74,10 +74,15 @@ HEADER_WORDS = {"week", "mtd", "qtd", "ytd", "actual", "total", "wow", "yoy", "v
 IGNORE_TEXT = ("beingvalidated", "previousstage")       # words inside a Databricks row that are not a row name
 LOW_CONF = 0.90                                          # below this, a difference is "Check manually", not "No match"
 CHECK = "Check manually"
-SKIP = "Not compared – Pending Validation"              # Power BI covers the row with a "Pending Validation" box
+SKIP = "Not compared"                                   # a report marks the number as not final (reason in the Note / Reason column)
 # Words that mean "this number is not final". Lines with these words are listed in the email (both reports).
 # Only a Power BI "Pending Validation" box stops a number from being compared; Databricks notes are listed but compared.
-WARN_WORDS = ["pending validation", "being validated", "under review", "not available", "no data", "data delayed",
+# v17: any of these on a report means "this number is not final". On Power BI, a row covered by one of them is
+# not compared. On Databricks, a row is not compared when the note sits on the row and its numbers could not be read.
+SKIP_PHRASES = ["pending validation", "pending review", "awaiting validation", "being validated", "under validation",
+                "validation in progress", "under review", "not available", "data not available", "no data", "data delayed",
+                "data pending", "not yet available", "coming soon", "temporarily unavailable", "under maintenance"]
+WARN_WORDS = SKIP_PHRASES + ["preliminary", "incomplete", "partial data", "error"] + ["pending validation", "being validated", "under review", "not available", "no data", "data delayed",
               "preliminary", "incomplete", "partial data", "error"]
 
 
@@ -456,7 +461,7 @@ def compare(dbx_rows, dbx_page1_lines, pbi_rows, pbi_pages):
                         pv = p["vals"][q - m]; emit(table, label, cname, dv, pv, *verdict(dv, pv, d["conf"][di]))
     return pd.DataFrame(res)
 
-print("Rules are ready. (version 16.10: Pending Validation, not-compared list, notes, changes since last run)")
+print("Rules are ready. (version 17: any 'not final' label on either report, reasons from the report text)")
 
 # COMMAND ----------
 # MAGIC %md
@@ -473,44 +478,64 @@ print("Power BI pages:", len(pbi_pages), "| table rows read:", len(pbi_rows))
 # The box hides the numbers on screen, but the numbers are still in the PDF text (checked Dec 14), so without this
 # they would be compared as normal numbers. Every row inside the box is marked "Not compared" instead.
 def find_pending(path):
+    """v17: find any phrase from SKIP_PHRASES drawn on a Power BI page, with the rows under it.
+    Returns one entry per label: page, the exact text found, 'box' or 'line', and the rows (name, numbers) it covers."""
     found = []
     with pdfplumber.open(path) as pdf:
         for pno, page in enumerate(pdf.pages, 1):
-            # split words by colour: the black "Pending Validation" label sits on top of the hidden (red/grey) numbers,
-            # and without this their letters get mixed into one word (Dec 14, Category & Operations)
+            # split words by colour: a black label drawn on top of hidden (red/grey) numbers otherwise mixes into one word
             words = page.extract_words(extra_attrs=["non_stroking_color"])
-            for w in words:
-                if not w["text"].lower().endswith("pending"): continue      # also "-95.5%Pending" when a hidden number touches the label
-                # "Validation" is the word just to the right on the same line. Do not rely on the word order: when the label
-                # sits on the same line as a row (Vision Operations, Dec 14), hidden numbers come between the two words.
-                v = [x for x in words if x["text"].lower().startswith("validat") and abs(x["top"] - w["top"]) <= 3 and 0 <= x["x0"] - w["x1"] <= 30]
-                if not v: continue
-                lx0, lx1, ltop, lbot = w["x0"], v[0]["x1"], w["top"], max(w["bottom"], v[0]["bottom"])
-                shapes = [o for o in list(page.rects) + list(page.curves) + list(page.images)
-                          if o["x0"] <= lx0 + 1 and o["x1"] >= lx1 - 1 and o["top"] <= ltop + 1 and o["bottom"] >= lbot - 1
-                          and (o["x1"] - o["x0"]) > (lx1 - lx0) + 20 and (o["bottom"] - o["top"]) < page.height * 0.5]
-                if shapes:                       # the grey box drawn over the rows: use its full height
-                    box = min(shapes, key=lambda o: (o["x1"] - o["x0"]) * (o["bottom"] - o["top"]))
-                    y0, y1, how = box["top"] - 2, box["bottom"] + 2, "box"
-                else:                            # no box found: only the rows on the same line as the label
-                    y0, y1, how = ltop - 12, lbot + 12, "line"
-                band = [x for x in words if x["top"] >= y0 and x["bottom"] <= y1
-                        and not x["text"].lower().startswith("validat")]
-                lines = []
-                for x in sorted(band, key=lambda x: (x["top"], x["x0"])):
-                    if lines and abs(lines[-1][0] - x["top"]) <= 4: lines[-1][1].append(x["text"])
-                    else: lines.append([x["top"], [x["text"]]])
-                out = []
-                for _, toks in lines:
-                    toks = [re.sub(r"(?i)pending$", "", t) for t in toks if t.lower() != "pending"]
-                    name = " ".join(t for t in toks if re.search(r"[A-Za-z]{2}", t) and not re.search(r"\d", t))
-                    vals = {num(t) for t in toks if re.search(r"\d", t)} | {digits(t) for t in toks if re.search(r"\d", t)}
-                    if name: out.append((name, vals))
-                found.append({"page": pno, "how": how, "lines": out})
+            seen = []
+            for phrase in SKIP_PHRASES:
+                parts = phrase.split()
+                for w in words:
+                    # the first word may have a hidden number stuck in front of it ("-95.5%Pending")
+                    if not re.sub(r"[^a-z]", "", w["text"].lower()).endswith(parts[0]): continue
+                    chain, last = [w], w
+                    for p in parts[1:]:          # the next words: to the right on the same line (hidden numbers may sit between)
+                        nxt = [x for x in words if re.sub(r"[^a-z]", "", x["text"].lower()).startswith(p[:6])
+                               and abs(x["top"] - last["top"]) <= 3 and 0 <= x["x0"] - last["x1"] <= 30]
+                        if not nxt: chain = None; break
+                        last = min(nxt, key=lambda x: x["x0"]); chain.append(last)
+                    if not chain: continue
+                    # the whole label: letters-only words touching it on the same line ("Values currently under review")
+                    for side_ in (0, 1):
+                        while True:
+                            e = chain[0] if side_ == 0 else chain[-1]
+                            adj = [x for x in words if x not in chain and abs(x["top"] - e["top"]) <= 3 and re.fullmatch(r"[A-Za-z'-]+[.:]?", x["text"])
+                                   and (0 <= e["x0"] - x["x1"] <= 8 if side_ == 0 else 0 <= x["x0"] - e["x1"] <= 8)]
+                            if not adj: break
+                            chain = ([adj[0]] + chain) if side_ == 0 else (chain + [adj[0]])
+                    lx0, lx1 = chain[0]["x0"], chain[-1]["x1"]
+                    ltop, lbot = min(c["top"] for c in chain), max(c["bottom"] for c in chain)
+                    if any(abs(ltop - t) < 3 and lx0 < x1 and lx1 > x0 for t, x0, x1 in seen): continue   # same label, shorter phrase
+                    seen.append((ltop, lx0, lx1))
+                    label = " ".join(re.sub(r"^[^A-Za-z]+", "", c["text"]) for c in chain)
+                    shapes = [o for o in list(page.rects) + list(page.curves) + list(page.images)
+                              if o["x0"] <= lx0 + 1 and o["x1"] >= lx1 - 1 and o["top"] <= ltop + 1 and o["bottom"] >= lbot - 1
+                              and (o["x1"] - o["x0"]) > (lx1 - lx0) + 20 and (o["bottom"] - o["top"]) < page.height * 0.5]
+                    if shapes:                   # the box drawn over the rows: use its full height
+                        box = min(shapes, key=lambda o: (o["x1"] - o["x0"]) * (o["bottom"] - o["top"]))
+                        y0, y1, how = box["top"] - 2, box["bottom"] + 2, "box"
+                    else:                        # no box: a footnote or a label on one row - only rows on the same line
+                        y0, y1, how = ltop - 12, lbot + 12, "line"
+                    ids = {id(c) for c in chain}
+                    band = [x for x in words if x["top"] >= y0 and x["bottom"] <= y1 and id(x) not in ids]
+                    lines = []
+                    for x in sorted(band, key=lambda x: (x["top"], x["x0"])):
+                        if lines and abs(lines[-1][0] - x["top"]) <= 4: lines[-1][1].append(x["text"])
+                        else: lines.append([x["top"], [x["text"]]])
+                    out = []
+                    for _, toks in lines:
+                        toks = [re.sub("(?i)" + parts[0] + "$", "", t) for t in toks]
+                        name = " ".join(t for t in toks if re.search(r"[A-Za-z]{2}", t) and not re.search(r"\d", t))
+                        vals = {num(t) for t in toks if re.search(r"\d", t)} | {digits(t) for t in toks if re.search(r"\d", t)}
+                        if name: out.append((name, vals))
+                    found.append({"page": pno, "how": how, "text": label, "side": "Power BI", "lines": out})
     return found
-PENDING = find_pending(PBI_PDF)
-print("Pending Validation boxes in Power BI:", len(PENDING))
-for b in PENDING: print(f"   - page {b['page']} ({'whole box' if b['how'] == 'box' else 'same line only - box size not found'}): " + " / ".join(nm for nm, _ in b["lines"]))
+PENDING = [b for b in find_pending(PBI_PDF) if b["lines"]]       # a label with no row under it (a footnote) goes to Notes instead
+print("'Not final' labels in Power BI (Pending Validation and similar):", len(PENDING))
+for b in PENDING: print(f"   - page {b['page']}: '{b['text']}' ({'whole box' if b['how'] == 'box' else 'same line only'}): " + " / ".join(nm for nm, _ in b["lines"]))
 
 # COMMAND ----------
 # MAGIC %md
@@ -572,6 +597,7 @@ res["tab"] = res["table"].map({t[0]: TAB_NAMES[t[1]] for t in TABLES})
 
 # ---- v16: rows under a Power BI "Pending Validation" box are not compared (the pair is skipped on both sides) ----
 PBI_PAGE = {t[0]: t[2] for t in TABLES}
+res["Reason"] = ""
 PBI_TAB = {t[2]: TAB_NAMES[t[1]] for t in TABLES}                # Power BI page -> tab name
 def pending_hit(r):
     k, p = raw(r["row"]), str(r["Power BI"])
@@ -585,10 +611,27 @@ def pending_hit(r):
 for i, r in res.iterrows():
     b = pending_hit(r)
     if b:
-        res.at[i, "Match?"] = SKIP
-        res.at[i, "Note"] = f"Power BI shows 'Pending Validation' over this row (Power BI page {b['page']}). The hidden number was not compared."
+        res.at[i, "Match?"] = SKIP; res.at[i, "Reason"] = f"'{b['text']}' shown in Power BI"
+        res.at[i, "Note"] = f"Power BI shows '{b['text']}' over this row (Power BI page {b['page']}). The number was not compared."
+# v17: Databricks side. The page is a picture, so only the words are known, not the box. A row is not compared when
+# its Databricks numbers could not be read AND a "not final" phrase is on the same line as the row name, or right next to it.
+DBX_PAGE = {t[0]: t[1] for t in TABLES}
+DBX_FLAGS = []
+for pg, lines in enumerate(reads[3], 1):
+    txt = [" ".join(x for x, _ in ln) for ln in lines]
+    for li, t in enumerate(txt):
+        hit = next((p for p in SKIP_PHRASES if raw(p) in raw(t)), None)
+        if hit: DBX_FLAGS.append({"page": pg, "line": li, "text": hit, "near": raw(" ".join(txt[max(0, li - 1):li + 2]))})
+for i, r in res.iterrows():
+    if r["Match?"] != CHECK or str(r["Databricks"]) not in ("", "?"): continue
+    k = raw(r["row"])
+    f = next((f for f in DBX_FLAGS if f["page"] == DBX_PAGE.get(r["table"]) and k and k in f["near"]), None)
+    if f:
+        res.at[i, "Match?"] = SKIP; res.at[i, "Reason"] = f"'{f['text']}' shown in Databricks"
+        res.at[i, "Note"] = f"The Databricks dashboard shows '{f['text']}' on this row and no number could be read. Not compared."
 n_skip = int((res["Match?"] == SKIP).sum())
-print("Not compared (Pending Validation in Power BI):", n_skip)
+print("Not compared (a report says the number is not final):", n_skip)
+for why, g in res[res["Match?"] == SKIP].groupby("Reason"): print(f"   - {why}: {len(g)}")
 
 # ---- v16: notes on either report that say a number is not final ----
 def note_hits(pages_lines):
@@ -598,7 +641,8 @@ def note_hits(pages_lines):
             low = re.sub(r"\s+", " ", t.lower())
             if any(raw(w) in raw(low) for w in WARN_WORDS) and (pg, t.strip()[:140]) not in out: out.append((pg, t.strip()[:140]))
     return out
-NOTES_PBI = [(pg, t) for pg, t in note_hits([(p, (txt or "").splitlines()) for p, txt in enumerate(pbi_pages, 1)]) if "pending validation" not in t.lower()]
+_lab = {raw(b["text"]) for b in PENDING}
+NOTES_PBI = [(pg, t) for pg, t in note_hits([(p, (txt or "").splitlines()) for p, txt in enumerate(pbi_pages, 1)]) if not any(l in raw(t) for l in _lab)]
 NOTES_DBX = note_hits([(p, [" ".join(x for x, _ in ln) for ln in lines]) for p, lines in enumerate(reads[3], 1)])
 print("Notes seen - Power BI:", len(NOTES_PBI), "| Databricks:", len(NOTES_DBX))
 
@@ -618,7 +662,7 @@ def page_phrases(pages_lines):
 SNAP = {"date": TODAY, "time": now.strftime("%H:%M"), "week": WEEK if "WEEK" in globals() else "",
         "pbi": page_phrases([(p, (txt or "").splitlines()) for p, txt in enumerate(pbi_pages, 1)]),
         "dbx": page_phrases([(p, [" ".join(x for x, _ in ln) for ln in lines]) for p, lines in enumerate(reads[3], 1)]),
-        "pending": [{"page": b["page"], "rows": [nm for nm, _ in b["lines"]]} for b in PENDING]}
+        "pending": [{"page": b["page"], "text": b["text"], "rows": [nm for nm, _ in b["lines"]]} for b in PENDING]}
 def words(ph): return {w.lower() for p in ph for w in re.findall(r"[A-Za-z]{3,}", p)}
 prev_files = sorted(f for f in glob.glob(os.path.join(SNAP_DIR, "snapshot_*.json")) if os.path.basename(f) < f"snapshot_{TODAY}")
 PREV = json.load(open(prev_files[-1], encoding="utf-8")) if prev_files else None
@@ -629,14 +673,18 @@ if PREV:
             now_ph, old_ph = set(SNAP[side].get(pg, [])), set(PREV[side].get(pg, []))
             now_w, old_w = words(now_ph), words(old_ph)
             # report a line only if it has a word the other run did not have on that page (stops noise from lines split differently)
-            new = [p for p in sorted(now_ph - old_ph) if words([p]) - old_w and not (side == "pbi" and "pendingvalidation" in raw(p))]   # Pending is reported below, by row
+            new = [p for p in sorted(now_ph - old_ph) if words([p]) - old_w and not (side == "pbi" and any(raw(b["text"]) in raw(p) for b in PENDING))]   # Pending is reported below, by row
             gone = [p for p in sorted(old_ph - now_ph) if words([p]) - now_w]
             if new: CHANGES.append(f"{label} · {tabname(pg)}: new text: " + " | ".join(f'"{x}"' for x in new[:8]) + (f" (+{len(new) - 8} more)" if len(new) > 8 else ""))
             if gone: CHANGES.append(f"{label} · {tabname(pg)}: text gone: " + " | ".join(f'"{x}"' for x in gone[:8]) + (f" (+{len(gone) - 8} more)" if len(gone) > 8 else ""))
     old_p = {(p["page"], " / ".join(p["rows"])) for p in PREV.get("pending", [])}
+    now_p = {(b["page"], " / ".join(nm for nm, _ in b["lines"])) for b in PENDING}
+    for p in PREV.get("pending", []):
+        if (p["page"], " / ".join(p["rows"])) not in now_p:
+            CHANGES.append(f"Power BI · {PBI_TAB.get(p['page'], p['page'])}: '{p.get('text', 'Pending Validation')}' is GONE from " + " / ".join(p["rows"]) + " (compared again today)")
     for b in PENDING:
         if (b["page"], " / ".join(nm for nm, _ in b["lines"])) not in old_p:
-            CHANGES.append(f"Power BI · {PBI_TAB.get(b['page'], b['page'])}: NEW 'Pending Validation' on " + " / ".join(nm for nm, _ in b["lines"]))
+            CHANGES.append(f"Power BI · {PBI_TAB.get(b['page'], b['page'])}: NEW '{b['text']}' on " + " / ".join(nm for nm, _ in b["lines"]))
 SNAP_FILE = os.path.join(SNAP_DIR, f"snapshot_{TODAY}.json"); json.dump(SNAP, open(SNAP_FILE, "w", encoding="utf-8"), indent=1)
 PREV_LABEL = PREV["date"] if PREV else None
 print("Compared with the snapshot of:", PREV_LABEL or "none yet (first run - changes will show from the next run)", "| changes found:", len(CHANGES))
@@ -732,7 +780,7 @@ n = res["Match?"].value_counts().reindex(ORDER, fill_value=0)
 found_all = len(res); total, read = len(res) - n_skip, len(res) - n_skip - n[CHECK]
 PCT = (n["Match"] + n["Match – style only"]) / max(read, 1) * 100
 print("Power BI last updated:", PBI_TIME, "| Week on the Databricks PDF:", WEEK)
-print(f"{PCT:.1f}% the same (of the {read} cells read on both sides)  |  " + "  |  ".join(f"{k}: {v}" for k, v in n.items()) + f"  |  Not compared (Pending Validation): {n_skip}")
+print(f"{PCT:.1f}% the same (of the {read} cells read on both sides)  |  " + "  |  ".join(f"{k}: {v}" for k, v in n.items()) + f"  |  Not compared: {n_skip}")
 by_tab = res.groupby("tab")["Match?"].value_counts().unstack(fill_value=0).reindex(index=list(TAB_NAMES.values()), columns=ORDER, fill_value=0)
 
 # ---- ALERTS: stop before anything is sent when the result does not look like a normal day ----
@@ -786,7 +834,7 @@ for i, (tab, r) in enumerate(list(by_tab.iterrows()) + [("All tabs", n)], 8):
     vals = [tab, int(r.sum())] + [int(r[k]) for k in ORDER] + [(r["Match"] + r["Match – style only"]) / max(r.sum() - r[CHECK], 1)]
     for j, v in enumerate(vals, 1): ws.cell(i, j, v)
     ws.cell(i, len(vals)).number_format = "0.0%"
-ws.cell(i + 1, 1, "Not compared (Pending Validation in Power BI)"); ws.cell(i + 1, 2, n_skip)
+ws.cell(i + 1, 1, "Not compared (a report says the number is not final)"); ws.cell(i + 1, 2, n_skip)
 for col, w in zip("ABCDEFG", [34, 30, 12, 20, 12, 16, 28]): ws.column_dimensions[col].width = w
 for tab in TAB_NAMES.values():
     sh = wb.create_sheet(tab)
@@ -833,17 +881,17 @@ for xi, (tab, r) in enumerate(by_tab5.iterrows()):
     bx.text(xi, -17, f"{r['Match']} match\n{r['Match – style only']} style only\n{r['No match']} no match\n{r[CHECK]} to check" + (f"\n{r[SKIP]} not compared" if r[SKIP] else ""), ha="center", va="top", fontsize=9.5, color=MUTED, linespacing=1.4)
 bx.set_xlim(-0.6, len(by_tab) - 0.4); bx.set_ylim(0, 100); bx.axis("off")
 bx.set_title("By tab (% of all numbers)", fontsize=15, fontweight="bold", color=INK, pad=34)
-fig.legend(handles=[Patch(color=c, label=l) for c, l in zip(COL5, ORDER + ["Not compared (Pending)"])], loc="upper right", bbox_to_anchor=(0.99, 0.965), frameon=False, fontsize=10.5, labelcolor=INK, ncol=3)
+fig.legend(handles=[Patch(color=c, label=l) for c, l in zip(COL5, ORDER + ["Not compared"])], loc="upper right", bbox_to_anchor=(0.99, 0.965), frameon=False, fontsize=10.5, labelcolor=INK, ncol=3)
 fig.text(0.03, 0.93, f"{REPORT} (Power BI vs Databricks)", fontsize=20, fontweight="bold", color=INK)
 fig.text(0.03, 0.875, f"As of {now.strftime('%b %d, %Y')}  ·  {WEEK}", fontsize=11, color=MUTED)
 fig.text(0.03, 0.005, "Automated PDF vs PDF check of tables and KPI cards. Charts and maps are not included.", fontsize=9, color=MUTED)
 import textwrap
 def _short(items, k=4): return items[:k] + ([f"+{len(items) - k} more (see email)"] if len(items) > k else [])
-_pend = [f"{t} ({int((res[(res['tab'] == t) & (res['Match?'] == SKIP)]).shape[0])})" for t in sorted({r["tab"] for r in res[res["Match?"] == SKIP].to_dict("records")})]
+_pend = [f"{t} ({len(g)}) – {why}" for (why, t), g in res[res["Match?"] == SKIP].groupby(["Reason", "tab"])]
 _chk = [f"{t} → {rw} ({len(g)})" for (t, rw), g in res[res["Match?"] == CHECK].groupby(["tab", "row"])]
 _new = [f"{TAB_NAMES[pg]}: {name}" for (pg, k), (name, nv) in sorted(extra_rows.items())] + [f"{tab}: {t} +{k} col" for t, (tab, k) in extra_cols.items()]
 _newp = [f"{PBI_TAB.get(pg, pg)}: {name}" for (pg, k), (name, nv) in sorted(pbi_extra_rows.items())] + [f"{tab}: {t} +{k} col" for t, (tab, k) in pbi_extra_cols.items()]
-NOTES = [("Not compared (Pending Validation in Power BI)", _pend, "#1F4E79"), ("To check by eye", _chk, "#1F4E79"),
+NOTES = [("Not compared", _pend, "#1F4E79"), ("To check by eye", _chk, "#1F4E79"),
          ("New in Databricks (not in Power BI)", _new, "#B42318"), ("New in Power BI (missing in Databricks)", _newp, "#B42318")]
 y = 0.285
 for title, items, colr in NOTES:
@@ -862,8 +910,8 @@ PNG = os.path.join(OUT_DIR, f"Validation_chart_{TODAY}.png"); plt.savefig(PNG, d
 L = (["*** DO NOT SEND - ALERTS ***"] + [f"- {a}" for a in ALERTS] + [""]) if ALERTS else []
 L += [f"Subject: {REPORT} Validation | Power BI vs Databricks | {WEEK} ({now.strftime('%b %d, %Y')})", "", "Hi Team,", "",
      f"Attached is the automated PDF vs PDF validation of the {REPORT} as of {now.strftime('%b %d, %Y')}. Power BI last updated: {PBI_TIME}.", "",
-     f"Overall, {PCT_ALL:.1f}% of all {found_all} metrics match (tables and KPI cards). {total} were compared and {n_skip} were not compared (Pending Validation in Power BI):", "",
-     f"- {n['Match']} Matches", f"- {n['Match – style only']} Style/formatting differences only", f"- {n['No match']} Mismatches", f"- {n[CHECK]} to check manually", f"- {n_skip} Not compared (Pending Validation in Power BI)", ""]
+     f"Overall, {PCT_ALL:.1f}% of all {found_all} metrics match (tables and KPI cards). {total} were compared and {n_skip} were not compared (see the reasons below):", "",
+     f"- {n['Match']} Matches", f"- {n['Match – style only']} Style/formatting differences only", f"- {n['No match']} Mismatches", f"- {n[CHECK]} to check manually", f"- {n_skip} Not compared (a report says the number is not final)", ""]
 mm = res[res["Match?"] == "No match"].to_dict("records")
 
 # ---- v16: always say what was NOT compared and why, what notes are on the reports, and what changed ----
@@ -876,8 +924,10 @@ def grouped(df):
     return out
 skipped, unread = res[res["Match?"] == SKIP], res[res["Match?"] == CHECK]
 L += ["Not compared today, and why:"]
-if len(skipped): L += [f"1. Pending Validation in Power BI ({len(skipped)} numbers) - the numbers are hidden under a 'Pending Validation' box, so they were not compared:"] + grouped(skipped)
-if len(unread): L += [f"{2 if len(skipped) else 1}. Could not be read cleanly ({len(unread)} numbers) - please check these by eye:"] + grouped(unread)
+_no = 0
+for why, g in skipped.groupby("Reason", sort=False):
+    _no += 1; L += [f"{_no}. {why} ({len(g)} numbers) - not compared:"] + grouped(g)
+if len(unread): _no += 1; L += [f"{_no}. Could not be read cleanly ({len(unread)} numbers) - please check these by eye:"] + grouped(unread)
 if not len(skipped) and not len(unread): L += ["- Nothing. Every number found was compared."]
 L += [""]
 if NOTES_PBI or NOTES_DBX:
