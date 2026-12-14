@@ -444,7 +444,7 @@ def compare(dbx_rows, dbx_page1_lines, pbi_rows, pbi_pages):
                         pv = p["vals"][q - m]; emit(table, label, cname, dv, pv, *verdict(dv, pv, d["conf"][di]))
     return pd.DataFrame(res)
 
-print("Rules are ready. (version 16.3: Pending Validation, not-compared list, notes, changes since last run)")
+print("Rules are ready. (version 16.4: Pending Validation, not-compared list, notes, changes since last run)")
 
 # COMMAND ----------
 # MAGIC %md
@@ -534,6 +534,9 @@ def merge_reads(r1, r2):
         if num(a) != num(b):
             if a in ("", "?") and b not in ("", "?"): out.loc[i] = r2.loc[i]      # only the second read got it
             elif a not in ("", "?") and b not in ("", "?"): out.at[i, "Match?"] = CHECK; out.at[i, "Note"] = f"The two reads of the Databricks PDF disagree ({a} / {b})."
+        elif a == b and a not in ("", "?") and r1.at[i, "Match?"] == CHECK and r2.at[i, "Match?"] == CHECK \
+                and "low confidence" in str(r1.at[i, "Note"]):
+            out.at[i, "Match?"] = "No match"; out.at[i, "Note"] = "Read with low confidence, but both reads of the Databricks PDF agree."
     return out
 res = merge_reads(*[compare(dbx_rows_from_lines(reads[s]), reads[s][0], pbi_rows, pbi_pages) for s in (3, 4)])
 
@@ -793,6 +796,8 @@ def grouped(df):
     out = []
     for (tab, table, row), g in df.groupby(["tab", "table", "row"], sort=False):
         out.append(f"   - {tab} → {table} → {row} ({len(g)} number{'s' if len(g) > 1 else ''})" + (f": {g.iloc[0]['Note']}" if g.iloc[0]["Note"] and g.iloc[0]["Match?"] == CHECK else ""))
+        if g.iloc[0]["Match?"] == CHECK:
+            out += [f"        · {r['column']}: Databricks {r['Databricks'] or '(not read)'} | Power BI {r['Power BI'] or '(not read)'}" for r in g.to_dict("records")]
     return out
 skipped, unread = res[res["Match?"] == SKIP], res[res["Match?"] == CHECK]
 L += ["Not compared today, and why:"]
