@@ -392,8 +392,7 @@ def compare(dbx_rows, dbx_page1_lines, pbi_rows, pbi_pages):
                             if sc >= max(3, -(-n * 6 // 10)) and (best is None or sc > best[0][0]): best = ((sc, 0), j, pv[o:o + n]); found_by_values = True
                 # v16: a Power BI "row" that agrees on no number and is either much longer than the table row or only a
                 # partial name match is chart labels (Dec 14: Delivered Orders read 574.2K / 571.8K from the chart) -> Check manually
-                chart_like = bool(d and best and not found_by_values and best[0][0] == 0 and n >= 3 and
-                                  (len(pbi_rows[best[1]]["vals"]) >= 2 * n or pbi_kind(pbi_rows[best[1]]["key"], names) != "exact"))
+                chart_like = bool(d and best and not found_by_values and best[0][0] == 0 and n >= 3)   # not one number agrees: wrong line
                 unsure, gap_note = set(), ""
                 if d and best is None:                     # a Power BI row with one or two empty cells: same name, fewer numbers
                     for j, r in enumerate(pbi_rows):
@@ -445,7 +444,7 @@ def compare(dbx_rows, dbx_page1_lines, pbi_rows, pbi_pages):
                         pv = p["vals"][q - m]; emit(table, label, cname, dv, pv, *verdict(dv, pv, d["conf"][di]))
     return pd.DataFrame(res)
 
-print("Rules are ready. (version 16: Pending Validation, not-compared list, notes, changes since last run)")
+print("Rules are ready. (version 16.2: Pending Validation, not-compared list, notes, changes since last run)")
 
 # COMMAND ----------
 # MAGIC %md
@@ -466,9 +465,13 @@ def find_pending(path):
     with pdfplumber.open(path) as pdf:
         for pno, page in enumerate(pdf.pages, 1):
             words = page.extract_words()
-            for i, w in enumerate(words[:-1]):
-                if w["text"].lower() != "pending" or not words[i + 1]["text"].lower().startswith("validat"): continue
-                lx0, lx1, ltop, lbot = w["x0"], words[i + 1]["x1"], w["top"], w["bottom"]
+            for w in words:
+                if not w["text"].lower().endswith("pending"): continue      # also "-95.5%Pending" when a hidden number touches the label
+                # "Validation" is the word just to the right on the same line. Do not rely on the word order: when the label
+                # sits on the same line as a row (Vision Operations, Dec 14), hidden numbers come between the two words.
+                v = [x for x in words if x["text"].lower().startswith("validat") and abs(x["top"] - w["top"]) <= 3 and 0 <= x["x0"] - w["x1"] <= 30]
+                if not v: continue
+                lx0, lx1, ltop, lbot = w["x0"], v[0]["x1"], w["top"], max(w["bottom"], v[0]["bottom"])
                 shapes = [o for o in list(page.rects) + list(page.curves) + list(page.images)
                           if o["x0"] <= lx0 + 1 and o["x1"] >= lx1 - 1 and o["top"] <= ltop + 1 and o["bottom"] >= lbot - 1
                           and (o["x1"] - o["x0"]) > (lx1 - lx0) + 20 and (o["bottom"] - o["top"]) < page.height * 0.5]
@@ -478,13 +481,14 @@ def find_pending(path):
                 else:                            # no box found: only the rows on the same line as the label
                     y0, y1, how = ltop - 12, lbot + 12, "line"
                 band = [x for x in words if x["top"] >= y0 and x["bottom"] <= y1
-                        and x["text"].lower() != "pending" and not x["text"].lower().startswith("validat")]
+                        and not x["text"].lower().startswith("validat")]
                 lines = []
                 for x in sorted(band, key=lambda x: (x["top"], x["x0"])):
                     if lines and abs(lines[-1][0] - x["top"]) <= 4: lines[-1][1].append(x["text"])
                     else: lines.append([x["top"], [x["text"]]])
                 out = []
                 for _, toks in lines:
+                    toks = [re.sub(r"(?i)pending$", "", t) for t in toks if t.lower() != "pending"]
                     name = " ".join(t for t in toks if re.search(r"[A-Za-z]{2}", t) and not re.search(r"\d", t))
                     vals = {num(t) for t in toks if re.search(r"\d", t)} | {digits(t) for t in toks if re.search(r"\d", t)}
                     if name: out.append((name, vals))
@@ -563,7 +567,7 @@ def note_hits(pages_lines):
     for pg, lines in pages_lines:
         for t in lines:
             low = re.sub(r"\s+", " ", t.lower())
-            if any(w in low for w in WARN_WORDS) and (pg, t.strip()[:140]) not in out: out.append((pg, t.strip()[:140]))
+            if any(raw(w) in raw(low) for w in WARN_WORDS) and (pg, t.strip()[:140]) not in out: out.append((pg, t.strip()[:140]))
     return out
 NOTES_PBI = [(pg, t) for pg, t in note_hits([(p, (txt or "").splitlines()) for p, txt in enumerate(pbi_pages, 1)]) if "pending validation" not in t.lower()]
 NOTES_DBX = note_hits([(p, [" ".join(x for x, _ in ln) for ln in lines]) for p, lines in enumerate(reads[3], 1)])
