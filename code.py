@@ -444,7 +444,7 @@ def compare(dbx_rows, dbx_page1_lines, pbi_rows, pbi_pages):
                         pv = p["vals"][q - m]; emit(table, label, cname, dv, pv, *verdict(dv, pv, d["conf"][di]))
     return pd.DataFrame(res)
 
-print("Rules are ready. (version 16.4: Pending Validation, not-compared list, notes, changes since last run)")
+print("Rules are ready. (version 16.5: Pending Validation, not-compared list, notes, changes since last run)")
 
 # COMMAND ----------
 # MAGIC %md
@@ -746,29 +746,35 @@ XLSX = os.path.join(OUT_DIR, f"Validation_auto_{TODAY}.xlsx"); wb.save(XLSX); pr
 import matplotlib.pyplot as plt
 from matplotlib.patches import Patch
 COL = ["#2E9E5B", "#E8A93B", "#D64545", "#9AA0A6"]; INK, MUTED = "#1A1A1A", "#6B7280"
+SKIP_COL = "#6FA8DC"                                   # blue = not compared (Pending Validation in Power BI)
+ORD5, COL5 = ORDER + [SKIP], COL + [SKIP_COL]
+n5 = list(n) + [n_skip]
+by_tab5 = res.groupby("tab")["Match?"].value_counts().unstack(fill_value=0).reindex(index=list(TAB_NAMES.values()), columns=ORD5, fill_value=0)
 fig = plt.figure(figsize=(15, 8.0)); fig.patch.set_facecolor("white")
 gs = fig.add_gridspec(1, 2, width_ratios=[1, 1.25], left=0.02, right=0.97, top=0.76, bottom=0.36, wspace=0.12)
 ax = fig.add_subplot(gs[0, 0])
-ax.pie([v for v in n if v], colors=[c for c, v in zip(COL, n) if v], startangle=90, counterclock=False, wedgeprops=dict(width=0.34, edgecolor="white", linewidth=3))
-ax.text(0, 0, f"{PCT:.1f}%", ha="center", va="center", fontsize=38, fontweight="bold", color=INK)
+ax.pie([v for v in n5 if v], colors=[c for c, v in zip(COL5, n5) if v], startangle=90, counterclock=False, wedgeprops=dict(width=0.34, edgecolor="white", linewidth=3))
+PCT_ALL = (n["Match"] + n["Match – style only"]) / max(found_all, 1) * 100
+ax.text(0, 0.06, f"{PCT_ALL:.1f}%", ha="center", va="center", fontsize=36, fontweight="bold", color=INK)
+ax.text(0, -0.28, f"of all {found_all} numbers", ha="center", va="center", fontsize=11, color=MUTED)
 ax.set_title("Overall (all tabs)", fontsize=15, fontweight="bold", color=INK, pad=10)
-ax.text(0, -1.20, f"{n['Match']} match · {n['Match – style only']} style only · {n['No match']} no match · {n[CHECK]} to check", ha="center", va="top", fontsize=12, color=MUTED)
+ax.text(0, -1.20, f"{n['Match']} match · {n['Match – style only']} style only · {n['No match']} no match · {n[CHECK]} to check · {n_skip} not compared", ha="center", va="top", fontsize=12, color=MUTED)
 ax.text(0, -1.38, f"{found_all} numbers found · {n_skip} not compared · {total} compared", ha="center", va="top", fontsize=11, color=MUTED)
 bx = fig.add_subplot(gs[0, 1])
-for xi, (tab, r) in enumerate(by_tab.iterrows()):
+for xi, (tab, r) in enumerate(by_tab5.iterrows()):
     tot, bottom = max(r.sum(), 1), 0
-    for k, c in zip(ORDER, COL):
+    for k, c in zip(ORD5, COL5):
         h = r[k] / tot * 100
         if h > 0: bx.bar(xi, h, bottom=bottom, color=c, width=0.6, edgecolor="white", linewidth=2)
         bottom += h
-    bx.text(xi, 102, f"{(r['Match'] + r['Match – style only']) / max(tot - r[CHECK], 1) * 100:.1f}%", ha="center", va="bottom", fontsize=14, fontweight="bold", color=INK)
+    bx.text(xi, 102, f"{(r['Match'] + r['Match – style only']) / tot * 100:.1f}%", ha="center", va="bottom", fontsize=14, fontweight="bold", color=INK)
     bx.text(xi, -4, tab.replace(" & ", " &\n"), ha="center", va="top", fontsize=12, color=INK)
-    bx.text(xi, -17, f"{r['Match']} match\n{r['Match – style only']} style only\n{r['No match']} no match\n{r[CHECK]} to check", ha="center", va="top", fontsize=9.5, color=MUTED, linespacing=1.4)
+    bx.text(xi, -17, f"{r['Match']} match\n{r['Match – style only']} style only\n{r['No match']} no match\n{r[CHECK]} to check" + (f"\n{r[SKIP]} not compared" if r[SKIP] else ""), ha="center", va="top", fontsize=9.5, color=MUTED, linespacing=1.4)
 bx.set_xlim(-0.6, len(by_tab) - 0.4); bx.set_ylim(0, 100); bx.axis("off")
-bx.set_title("By tab", fontsize=15, fontweight="bold", color=INK, pad=34)
-fig.legend(handles=[Patch(color=c, label=l) for c, l in zip(COL, ORDER)], loc="lower right", bbox_to_anchor=(0.99, 0.015), frameon=False, fontsize=12, labelcolor=INK, ncol=4)
+bx.set_title("By tab (% of all numbers)", fontsize=15, fontweight="bold", color=INK, pad=34)
+fig.legend(handles=[Patch(color=c, label=l) for c, l in zip(COL5, ORDER + ["Not compared (Pending)"])], loc="upper right", bbox_to_anchor=(0.99, 0.965), frameon=False, fontsize=10.5, labelcolor=INK, ncol=3)
 fig.text(0.03, 0.93, f"{REPORT} (Power BI vs Databricks)", fontsize=20, fontweight="bold", color=INK)
-fig.text(0.03, 0.875, f"As of {now.strftime('%b %d, %Y %I:%M %p')}  ·  {WEEK}  ·  Power BI updated {PBI_TIME}", fontsize=11, color=MUTED)
+fig.text(0.03, 0.875, f"As of {now.strftime('%b %d, %Y')}  ·  {WEEK}", fontsize=11, color=MUTED)
 fig.text(0.03, 0.03, "Automated PDF vs PDF check of tables and KPI cards. Charts and maps are not included.", fontsize=10, color=MUTED)
 _new = [f"{TAB_NAMES[pg]}: row {name}" for (pg, k), (name, nv) in sorted(extra_rows.items())] + [f"{tab}: {t} +{k} column(s)" for t, (tab, k) in extra_cols.items()]
 fig.text(0.03, 0.065, ("New in Databricks (not in Power BI):  " + "  ·  ".join(_new)) if _new else "New in Databricks (not in Power BI):  none",
@@ -787,8 +793,8 @@ PNG = os.path.join(OUT_DIR, f"Validation_chart_{TODAY}.png"); plt.savefig(PNG, d
 L = (["*** DO NOT SEND - ALERTS ***"] + [f"- {a}" for a in ALERTS] + [""]) if ALERTS else []
 L += [f"Subject: {REPORT} Validation | Power BI vs Databricks | {WEEK} ({now.strftime('%b %d, %Y')})", "", "Hi Team,", "",
      f"Attached is the automated PDF vs PDF validation of the {REPORT} as of {now.strftime('%b %d, %Y')}. Power BI last updated: {PBI_TIME}.", "",
-     f"Overall, {PCT:.1f}% of metrics are aligned, with {total} metrics compared (tables and KPI cards; {found_all} found, {n_skip} not compared):", "",
-     f"- {n['Match']} Matches", f"- {n['Match – style only']} Style/formatting differences only", f"- {n['No match']} Mismatches", f"- {n[CHECK]} to check manually", ""]
+     f"Overall, {PCT_ALL:.1f}% of all {found_all} metrics match (tables and KPI cards). {total} were compared and {n_skip} were not compared (Pending Validation in Power BI):", "",
+     f"- {n['Match']} Matches", f"- {n['Match – style only']} Style/formatting differences only", f"- {n['No match']} Mismatches", f"- {n[CHECK]} to check manually", f"- {n_skip} Not compared (Pending Validation in Power BI)", ""]
 mm = res[res["Match?"] == "No match"].to_dict("records")
 
 # ---- v16: always say what was NOT compared and why, what notes are on the reports, and what changed ----
