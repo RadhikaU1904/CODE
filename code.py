@@ -456,7 +456,7 @@ def compare(dbx_rows, dbx_page1_lines, pbi_rows, pbi_pages):
                         pv = p["vals"][q - m]; emit(table, label, cname, dv, pv, *verdict(dv, pv, d["conf"][di]))
     return pd.DataFrame(res)
 
-print("Rules are ready. (version 16.9: Pending Validation, not-compared list, notes, changes since last run)")
+print("Rules are ready. (version 16.10: Pending Validation, not-compared list, notes, changes since last run)")
 
 # COMMAND ----------
 # MAGIC %md
@@ -695,12 +695,16 @@ def on_dbx(key, ppage):
     if not key or key in text: return True
     n = len(key)
     return any(difflib.SequenceMatcher(None, key, text[i:i + n]).ratio() >= 0.85 for i in range(0, max(1, len(text) - n + 1), 2))
+ALL_NAMES = [nm for tb in TABLES for row in (tb[6] or []) for nm in spec(row)[0]]
 pbi_extra_rows = {}
 for r in pbi_rows:
     k, name = r["key"], r["name"]
     if r["page"] not in DBX_OF or len(r["vals"]) < 3 or len(k) < 3: continue
     if re.fullmatch(r"r\d{1,3}", k) or re.match(r"(wk|week|page)\d", k): continue
     if any(raw(w) in k for w in WARN_WORDS) or "pending" in k: continue                 # warning labels, not rows
+    if re.search(r"\d", name) or name.lower().count(" vs ") >= 2: continue               # jumbled text / map tiles / chart legends
+    if any(pbi_kind(k, [nm]) for nm in ALL_NAMES) or any(k.startswith(raw(nm)) for nm in ALL_NAMES if len(raw(nm)) >= 5): continue
+    if any(len(raw(nm)) >= 4 and difflib.SequenceMatcher(None, sorted(k), sorted(raw(nm) * 2)).ratio() >= 0.9 for nm in ALL_NAMES): continue   # letters of a known name printed twice
     if any(i and i in k for i in IGN) or known_row(k) or on_dbx(k, r["page"]): continue
     if any(b["page"] == r["page"] and any(raw(nm) == k for nm, _ in b["lines"]) for b in PENDING): continue
     pbi_extra_rows[(r["page"], k)] = (name, len(r["vals"]))
@@ -714,10 +718,7 @@ for table, dp, pp, kind, cols, types, rows in TABLES:
         if p: extras.append(len(p["vals"]) - n)
     if len(extras) >= 3 and len(set(extras)) == 1 and extras[0] > 0:      # every row has the same number of extra values
         pbi_extra_cols[table] = (TAB_NAMES[dp], extras[0])
-for (pg, k), (name, nv) in sorted(pbi_extra_rows.items()):
-    res.loc[len(res)] = {"table": "Extra in Power BI", "row": name, "column": "whole row", "Databricks": "(row not in Databricks)",
-                         "Power BI": f"row with {nv} numbers", "Match?": "No match",
-                         "Note": "This row is in Power BI but not in the Databricks dashboard.", "tab": PBI_TAB.get(pg, f"Power BI page {pg}")}
+# listed in the email and chart only (not counted in the %), until the check has run cleanly for a few days
 print(f"Extra rows in Power BI (not in Databricks): {len(pbi_extra_rows)}")
 for (pg, k), (name, nv) in sorted(pbi_extra_rows.items()): print(f"   - {PBI_TAB.get(pg, pg)}: {name} ({nv} numbers)")
 print(f"Extra columns in Power BI (not in Databricks): {len(pbi_extra_cols)}")
@@ -810,8 +811,8 @@ SKIP_COL = "#6FA8DC"                                   # blue = not compared (Pe
 ORD5, COL5 = ORDER + [SKIP], COL + [SKIP_COL]
 n5 = list(n) + [n_skip]
 by_tab5 = res.groupby("tab")["Match?"].value_counts().unstack(fill_value=0).reindex(index=list(TAB_NAMES.values()), columns=ORD5, fill_value=0)
-fig = plt.figure(figsize=(15, 8.0)); fig.patch.set_facecolor("white")
-gs = fig.add_gridspec(1, 2, width_ratios=[1, 1.25], left=0.02, right=0.97, top=0.76, bottom=0.36, wspace=0.12)
+fig = plt.figure(figsize=(15, 10.5)); fig.patch.set_facecolor("white")
+gs = fig.add_gridspec(1, 2, width_ratios=[1, 1.25], left=0.02, right=0.97, top=0.80, bottom=0.47, wspace=0.12)
 ax = fig.add_subplot(gs[0, 0])
 ax.pie([v for v in n5 if v], colors=[c for c, v in zip(COL5, n5) if v], startangle=90, counterclock=False, wedgeprops=dict(width=0.34, edgecolor="white", linewidth=3))
 PCT_ALL = (n["Match"] + n["Match – style only"]) / max(found_all, 1) * 100
@@ -836,15 +837,20 @@ fig.legend(handles=[Patch(color=c, label=l) for c, l in zip(COL5, ORDER + ["Not 
 fig.text(0.03, 0.93, f"{REPORT} (Power BI vs Databricks)", fontsize=20, fontweight="bold", color=INK)
 fig.text(0.03, 0.875, f"As of {now.strftime('%b %d, %Y')}  ·  {WEEK}", fontsize=11, color=MUTED)
 fig.text(0.03, 0.005, "Automated PDF vs PDF check of tables and KPI cards. Charts and maps are not included.", fontsize=9, color=MUTED)
-_new = [f"{TAB_NAMES[pg]}: row {name}" for (pg, k), (name, nv) in sorted(extra_rows.items())] + [f"{tab}: {t} +{k} column(s)" for t, (tab, k) in extra_cols.items()]
-fig.text(0.03, 0.065, ("New in Databricks (not in Power BI):  " + "  ·  ".join(_new)) if _new else "New in Databricks (not in Power BI):  none",
-         fontsize=10, color=("#B42318" if _new else MUTED), fontweight=("bold" if _new else "normal"))
-_newp = [f"{PBI_TAB.get(pg, pg)}: row {name}" for (pg, k), (name, nv) in sorted(pbi_extra_rows.items())] + [f"{tab}: {t} +{k} column(s)" for t, (tab, k) in pbi_extra_cols.items()]
-fig.text(0.03, 0.035, ("New in Power BI (missing in Databricks):  " + "  ·  ".join(_newp)) if _newp else "New in Power BI (missing in Databricks):  none",
-         fontsize=10, color=("#B42318" if _newp else MUTED), fontweight=("bold" if _newp else "normal"))
-_pend_tabs = sorted({r["tab"] for r in res[res["Match?"] == SKIP].to_dict("records")})
-fig.text(0.03, 0.10, (f"Not compared: {n_skip} numbers under 'Pending Validation' in Power BI ({', '.join(_pend_tabs)})" if n_skip else "Not compared: none")
-         + f"   ·   To check by eye: {n[CHECK]}", fontsize=10, color=("#1F4E79" if n_skip or n[CHECK] else MUTED), fontweight=("bold" if n_skip or n[CHECK] else "normal"))
+import textwrap
+def _short(items, k=4): return items[:k] + ([f"+{len(items) - k} more (see email)"] if len(items) > k else [])
+_pend = [f"{t} ({int((res[(res['tab'] == t) & (res['Match?'] == SKIP)]).shape[0])})" for t in sorted({r["tab"] for r in res[res["Match?"] == SKIP].to_dict("records")})]
+_chk = [f"{t} → {rw} ({len(g)})" for (t, rw), g in res[res["Match?"] == CHECK].groupby(["tab", "row"])]
+_new = [f"{TAB_NAMES[pg]}: {name}" for (pg, k), (name, nv) in sorted(extra_rows.items())] + [f"{tab}: {t} +{k} col" for t, (tab, k) in extra_cols.items()]
+_newp = [f"{PBI_TAB.get(pg, pg)}: {name}" for (pg, k), (name, nv) in sorted(pbi_extra_rows.items())] + [f"{tab}: {t} +{k} col" for t, (tab, k) in pbi_extra_cols.items()]
+NOTES = [("Not compared (Pending Validation in Power BI)", _pend, "#1F4E79"), ("To check by eye", _chk, "#1F4E79"),
+         ("New in Databricks (not in Power BI)", _new, "#B42318"), ("New in Power BI (missing in Databricks)", _newp, "#B42318")]
+y = 0.285
+for title, items, colr in NOTES:
+    fig.text(0.03, y, f"{title}:" + ("" if items else "  none"), fontsize=10, fontweight="bold", color=(colr if items else MUTED)); y -= 0.028
+    for it in _short(items):
+        fig.text(0.05, y, "• " + textwrap.shorten(it, 110, placeholder="…"), fontsize=9.5, color=INK); y -= 0.024
+    y -= 0.006
 PNG = os.path.join(OUT_DIR, f"Validation_chart_{TODAY}.png"); plt.savefig(PNG, dpi=140); plt.show(); print("Chart saved:", PNG)
 
 # COMMAND ----------
