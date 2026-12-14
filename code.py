@@ -392,8 +392,20 @@ def compare(dbx_rows, dbx_page1_lines, pbi_rows, pbi_pages):
                             if sc >= max(3, -(-n * 6 // 10)) and (best is None or sc > best[0][0]): best = ((sc, 0), j, pv[o:o + n]); found_by_values = True
                 # v16: a Power BI "row" that agrees on no number and is either much longer than the table row or only a
                 # partial name match is chart labels (Dec 14: Delivered Orders read 574.2K / 571.8K from the chart) -> Check manually
+                gap_note = ""
                 chart_like = bool(d and best and not found_by_values and best[0][0] == 0 and n >= 3)   # not one number agrees: wrong line
-                unsure, gap_note = set(), ""
+                if chart_like:
+                    # v16.8: the row name often sits next to the chart labels and the real table numbers are on the next line
+                    # with no name (Rx Delivery funnel, Delivered Orders). Pick the nearest unnamed line after it whose number
+                    # kinds (K / % / M) are the same as the Databricks row and that agrees on at least one number.
+                    near = [(abs(j - best[1]), j, r["vals"][:n]) for j, r in enumerate(pbi_rows)
+                            if j not in used_p and j != best[1] and r["page"] == pp and not r["key"] and len(r["vals"]) >= n
+                            and [vkind(v) for v in r["vals"][:n]] == [vkind(v) for v in d["vals"][:n]]
+                            and sum(num(a) == num(b) for a, b in zip(d["vals"], r["vals"][:n])) >= 1 and abs(j - best[1]) <= 3]
+                    if near:
+                        _, j2, pv2 = min(near); best = ((0, 0), j2, pv2); chart_like = False
+                        gap_note = "Power BI row name sits next to a chart; the table numbers were found on the next line."
+                unsure = set()
                 if d and best is None:                     # a Power BI row with one or two empty cells: same name, fewer numbers
                     for j, r in enumerate(pbi_rows):
                         if j in used_p or r["page"] != pp or not pbi_kind(r["key"], names): continue
@@ -444,7 +456,7 @@ def compare(dbx_rows, dbx_page1_lines, pbi_rows, pbi_pages):
                         pv = p["vals"][q - m]; emit(table, label, cname, dv, pv, *verdict(dv, pv, d["conf"][di]))
     return pd.DataFrame(res)
 
-print("Rules are ready. (version 16.5: Pending Validation, not-compared list, notes, changes since last run)")
+print("Rules are ready. (version 16.9: Pending Validation, not-compared list, notes, changes since last run)")
 
 # COMMAND ----------
 # MAGIC %md
@@ -503,7 +515,7 @@ for b in PENDING: print(f"   - page {b['page']} ({'whole box' if b['how'] == 'bo
 # COMMAND ----------
 # MAGIC %md
 # MAGIC ## Step 5: read the Databricks PDF as a picture, two times
-# MAGIC The numbers in this PDF are pictures. Each page is read at two zoom levels. A number is trusted only if both reads agree.
+# MAGIC The numbers in this PDF are pictures. Each page is read at three zoom levels. When the reads disagree, the number that two of them agree on is used.
 
 # COMMAND ----------
 import pypdfium2 as pdfium
@@ -511,7 +523,7 @@ from rapidocr_onnxruntime import RapidOCR
 ocr = RapidOCR()
 doc = pdfium.PdfDocument(DBX_PDF)
 reads = {}
-for scale in (3, 4):
+for scale in (3, 4, 5):          # 3 reads: when two disagree, the third decides
     lines = []
     for i in range(len(doc)):
         img = doc[i].render(scale=scale).to_numpy()
@@ -538,7 +550,19 @@ def merge_reads(r1, r2):
                 and "low confidence" in str(r1.at[i, "Note"]):
             out.at[i, "Match?"] = "No match"; out.at[i, "Note"] = "Read with low confidence, but both reads of the Databricks PDF agree."
     return out
-res = merge_reads(*[compare(dbx_rows_from_lines(reads[s]), reads[s][0], pbi_rows, pbi_pages) for s in (3, 4)])
+_r = [compare(dbx_rows_from_lines(reads[s]), reads[s][0], pbi_rows, pbi_pages) for s in (3, 4, 5)]
+res = merge_reads(_r[0], _r[1])
+for i in range(len(res)):
+    if res.at[i, "Match?"] != CHECK or "disagree" not in str(res.at[i, "Note"]) or i >= len(_r[2]): continue
+    a, b, c, p = _r[0].at[i, "Databricks"], _r[1].at[i, "Databricks"], _r[2].at[i, "Databricks"], res.at[i, "Power BI"]
+    win = a if num(a) == num(c) else b if num(b) == num(c) else None          # two of the three reads agree
+    how = "two of three reads agree"
+    if win is None and p and num(p) in (num(a), num(b), num(c)):              # all three differ: one of them equals Power BI
+        win, how = p, "the reads differ; one read equals the Power BI number"
+    if win is not None:
+        res.at[i, "Databricks"] = win
+        res.at[i, "Match?"] = "Match" if num(win) == num(p) else "No match"
+        res.at[i, "Note"] = f"Databricks read 3 times ({a} / {b} / {c}): {how}."
 
 import os, datetime as dt
 from zoneinfo import ZoneInfo
@@ -663,6 +687,42 @@ for (pg, k), (name, nv) in sorted(extra_rows.items()):
 print(f"Extra rows in Databricks (not in Power BI): {len(extra_rows)}")
 for (pg, k), (name, nv) in sorted(extra_rows.items()): print(f"   - {TAB_NAMES[pg]}: {name} ({nv} numbers)")
 
+# ---- v16.9: the other way round - rows / columns in Power BI that the Databricks dashboard does not have ----
+DBX_OF = {t[2]: t[1] for t in TABLES}                       # Power BI page -> Databricks page
+DBX_TEXT = {p: raw(" ".join(t for ln in lines for t, _ in ln)) for p, lines in enumerate(reads[3], 1)}
+def on_dbx(key, ppage):
+    text = DBX_TEXT.get(DBX_OF.get(ppage), "")
+    if not key or key in text: return True
+    n = len(key)
+    return any(difflib.SequenceMatcher(None, key, text[i:i + n]).ratio() >= 0.85 for i in range(0, max(1, len(text) - n + 1), 2))
+pbi_extra_rows = {}
+for r in pbi_rows:
+    k, name = r["key"], r["name"]
+    if r["page"] not in DBX_OF or len(r["vals"]) < 3 or len(k) < 3: continue
+    if re.fullmatch(r"r\d{1,3}", k) or re.match(r"(wk|week|page)\d", k): continue
+    if any(raw(w) in k for w in WARN_WORDS) or "pending" in k: continue                 # warning labels, not rows
+    if any(i and i in k for i in IGN) or known_row(k) or on_dbx(k, r["page"]): continue
+    if any(b["page"] == r["page"] and any(raw(nm) == k for nm, _ in b["lines"]) for b in PENDING): continue
+    pbi_extra_rows[(r["page"], k)] = (name, len(r["vals"]))
+pbi_extra_cols = {}
+for table, dp, pp, kind, cols, types, rows in TABLES:
+    if kind != "plain" or not cols: continue
+    extras = []
+    for row in rows:
+        names, present = spec(row); n = len(present or cols)
+        p = next((r for r in pbi_rows if r["page"] == pp and pbi_kind(r["key"], names) == "exact"), None)
+        if p: extras.append(len(p["vals"]) - n)
+    if len(extras) >= 3 and len(set(extras)) == 1 and extras[0] > 0:      # every row has the same number of extra values
+        pbi_extra_cols[table] = (TAB_NAMES[dp], extras[0])
+for (pg, k), (name, nv) in sorted(pbi_extra_rows.items()):
+    res.loc[len(res)] = {"table": "Extra in Power BI", "row": name, "column": "whole row", "Databricks": "(row not in Databricks)",
+                         "Power BI": f"row with {nv} numbers", "Match?": "No match",
+                         "Note": "This row is in Power BI but not in the Databricks dashboard.", "tab": PBI_TAB.get(pg, f"Power BI page {pg}")}
+print(f"Extra rows in Power BI (not in Databricks): {len(pbi_extra_rows)}")
+for (pg, k), (name, nv) in sorted(pbi_extra_rows.items()): print(f"   - {PBI_TAB.get(pg, pg)}: {name} ({nv} numbers)")
+print(f"Extra columns in Power BI (not in Databricks): {len(pbi_extra_cols)}")
+for t, (tab, k) in pbi_extra_cols.items(): print(f"   - {tab}: {t} table has {k} extra column(s)")
+
 m = re.search(r"Last Updated\s*:?\s*([0-9/]+\s+[0-9:]+\s*[AP]M)", " ".join(pbi_pages)); PBI_TIME = m.group(1) if m else "not found in the PDF"
 wk = next((t for ln in reads[3][0] for t, s in ln if "WEEKSHOWN" in t.upper().replace(" ", "")), "")
 WEEK = re.sub(r"(?i)week\s*shown\s*:?\s*", "", wk).strip() or "week not read"
@@ -775,10 +835,13 @@ bx.set_title("By tab (% of all numbers)", fontsize=15, fontweight="bold", color=
 fig.legend(handles=[Patch(color=c, label=l) for c, l in zip(COL5, ORDER + ["Not compared (Pending)"])], loc="upper right", bbox_to_anchor=(0.99, 0.965), frameon=False, fontsize=10.5, labelcolor=INK, ncol=3)
 fig.text(0.03, 0.93, f"{REPORT} (Power BI vs Databricks)", fontsize=20, fontweight="bold", color=INK)
 fig.text(0.03, 0.875, f"As of {now.strftime('%b %d, %Y')}  ·  {WEEK}", fontsize=11, color=MUTED)
-fig.text(0.03, 0.03, "Automated PDF vs PDF check of tables and KPI cards. Charts and maps are not included.", fontsize=10, color=MUTED)
+fig.text(0.03, 0.005, "Automated PDF vs PDF check of tables and KPI cards. Charts and maps are not included.", fontsize=9, color=MUTED)
 _new = [f"{TAB_NAMES[pg]}: row {name}" for (pg, k), (name, nv) in sorted(extra_rows.items())] + [f"{tab}: {t} +{k} column(s)" for t, (tab, k) in extra_cols.items()]
 fig.text(0.03, 0.065, ("New in Databricks (not in Power BI):  " + "  ·  ".join(_new)) if _new else "New in Databricks (not in Power BI):  none",
          fontsize=10, color=("#B42318" if _new else MUTED), fontweight=("bold" if _new else "normal"))
+_newp = [f"{PBI_TAB.get(pg, pg)}: row {name}" for (pg, k), (name, nv) in sorted(pbi_extra_rows.items())] + [f"{tab}: {t} +{k} column(s)" for t, (tab, k) in pbi_extra_cols.items()]
+fig.text(0.03, 0.035, ("New in Power BI (missing in Databricks):  " + "  ·  ".join(_newp)) if _newp else "New in Power BI (missing in Databricks):  none",
+         fontsize=10, color=("#B42318" if _newp else MUTED), fontweight=("bold" if _newp else "normal"))
 _pend_tabs = sorted({r["tab"] for r in res[res["Match?"] == SKIP].to_dict("records")})
 fig.text(0.03, 0.10, (f"Not compared: {n_skip} numbers under 'Pending Validation' in Power BI ({', '.join(_pend_tabs)})" if n_skip else "Not compared: none")
          + f"   ·   To check by eye: {n[CHECK]}", fontsize=10, color=("#1F4E79" if n_skip or n[CHECK] else MUTED), fontweight=("bold" if n_skip or n[CHECK] else "normal"))
@@ -829,6 +892,7 @@ def _val(v):
     unit = m.group(3) or ("$" if "$" in t else "pts")
     return x * {"K": 1e3, "M": 1e6, "B": 1e9}.get(unit, 1), ("%" if unit == "%" else "pts" if unit == "pts" else "amt")
 def size_group(r):
+    if r["Databricks"] == "(row not in Databricks)": return "Row only in Power BI"
     if r["Power BI"] in ("(row not in Power BI)",) or r["column"] == "whole row": return "Row only in Databricks"
     (a, ua), (b, ub) = _val(r["Databricks"]), _val(r["Power BI"])
     if a is None or b is None or ua != ub: return "Different format - check by eye"
@@ -846,6 +910,9 @@ if extra_rows or extra_cols:
     L += ["", "New in the Databricks dashboard (not in Power BI):"]
     L += [f"- {TAB_NAMES[pg]}: row '{name}'" for (pg, k), (name, nv) in sorted(extra_rows.items())]
     L += [f"- {tab}: {t} table has {k} extra column(s)" for t, (tab, k) in extra_cols.items()]
+L += ["", "New in Power BI (missing in the Databricks dashboard):"]
+L += ([f"- {PBI_TAB.get(pg, pg)}: row '{name}'" for (pg, k), (name, nv) in sorted(pbi_extra_rows.items())]
+      + [f"- {tab}: {t} table has {k} extra column(s) in Power BI" for t, (tab, k) in pbi_extra_cols.items()]) or ["- None. Every Power BI row and column is in Databricks."]
 L += ["", "The attached Excel has the detailed results by tab.", "", "Thanks,", SIGN_OFF]
 EMAIL = "\n".join(L); print(EMAIL); print("\n" + "-" * 30 + " end of email " + "-" * 30)
 _ = open(os.path.join(OUT_DIR, f"Validation_email_{TODAY}.txt"), "w", encoding="utf-8").write(EMAIL)
