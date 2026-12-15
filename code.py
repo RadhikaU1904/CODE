@@ -461,7 +461,7 @@ def compare(dbx_rows, dbx_page1_lines, pbi_rows, pbi_pages):
                         pv = p["vals"][q - m]; emit(table, label, cname, dv, pv, *verdict(dv, pv, d["conf"][di]))
     return pd.DataFrame(res)
 
-print("Rules are ready. (version 17: any 'not final' label on either report, reasons from the report text)")
+print("Rules are ready. (version 17.3: any 'not final' label on either report, reasons from the report text)")
 
 # COMMAND ----------
 # MAGIC %md
@@ -599,13 +599,20 @@ res["tab"] = res["table"].map({t[0]: TAB_NAMES[t[1]] for t in TABLES})
 PBI_PAGE = {t[0]: t[2] for t in TABLES}
 res["Reason"] = ""
 PBI_TAB = {t[2]: TAB_NAMES[t[1]] for t in TABLES}                # Power BI page -> tab name
+_ROWNAMES = {}                                                   # Power BI page -> all row names compared on that page
+for _r in res.to_dict("records"): _ROWNAMES.setdefault(PBI_PAGE.get(_r["table"]), set()).add(raw(_r["row"]))
+def _best_row(kn, page):
+    # v17.3: the row name that fits this box line best. A shorter name inside it ("Warranty" inside
+    # "Warranty Conversion %", Dec 15) loses to the full name, so a row next to the box is not skipped by mistake.
+    cands = [c for c in _ROWNAMES.get(page, ()) if c and (c == kn or (len(c) >= 5 and c in kn) or (len(kn) >= 5 and kn in c))]
+    return max(cands, key=lambda c: (c == kn, len(c) if c in kn else -len(c)), default=None)
 def pending_hit(r):
     k, p = raw(r["row"]), str(r["Power BI"])
     for b in PENDING:
         if b["page"] != PBI_PAGE.get(r["table"]): continue
         for name, vals in b["lines"]:
             kn = raw(name)
-            if not (k == kn or (len(k) >= 5 and k in kn) or (len(kn) >= 5 and kn in k)): continue
+            if _best_row(kn, b["page"]) != k: continue
             if p in ("", "(blank)") or num(p) in vals or digits(p) in vals: return b
     return None
 for i, r in res.iterrows():
@@ -657,11 +664,17 @@ def page_phrases(pages_lines):
     out = {}
     for pg, lines in pages_lines:
         ph = {phrase(t) for t in lines}
-        out[str(pg)] = sorted(p for p in ph if len(raw(p)) >= 4 and re.search(r"[A-Za-z]{3}", p) and not any(k in raw(p) for k in SNAP_SKIP))
+        out[str(pg)] = sorted(p for p in ph if len(raw(p)) >= 4 and re.search(r"[A-Za-z]{3}", p) and not any(k in raw(p) for k in SNAP_SKIP)
+                              and len(p.split()) <= 6                                   # v17.3: labels only - long sentences (Executive Read, footnotes) change every day
+                              and sum(len(w) == 1 for w in p.split()) < 2               # jumbled text from overlapping PDF layers ("R x e rcMh")
+                              and not re.search(r"[a-z][A-Z][a-z]*[A-Z]|\b[A-Z]{2}[a-z]{3,}", p))   # "VKisits", "rcMh" style jumbles
     return out
+def page_raw(pages_lines): return {str(pg): raw(" ".join(lines)) for pg, lines in pages_lines}
 SNAP = {"date": TODAY, "time": now.strftime("%H:%M"), "week": WEEK if "WEEK" in globals() else "",
         "pbi": page_phrases([(p, (txt or "").splitlines()) for p, txt in enumerate(pbi_pages, 1)]),
         "dbx": page_phrases([(p, [" ".join(x for x, _ in ln) for ln in lines]) for p, lines in enumerate(reads[3], 1)]),
+        "pbi_raw": page_raw([(p, (txt or "").splitlines()) for p, txt in enumerate(pbi_pages, 1)]),
+        "dbx_raw": page_raw([(p, [" ".join(x for x, _ in ln) for ln in lines]) for p, lines in enumerate(reads[3], 1)]),
         "pending": [{"page": b["page"], "text": b["text"], "rows": [nm for nm, _ in b["lines"]]} for b in PENDING]}
 def words(ph): return {w.lower() for p in ph for w in re.findall(r"[A-Za-z]{3,}", p)}
 prev_files = sorted(f for f in glob.glob(os.path.join(SNAP_DIR, "snapshot_*.json")) if os.path.basename(f) < f"snapshot_{TODAY}")
@@ -673,18 +686,24 @@ if PREV:
             now_ph, old_ph = set(SNAP[side].get(pg, [])), set(PREV[side].get(pg, []))
             now_w, old_w = words(now_ph), words(old_ph)
             # report a line only if it has a word the other run did not have on that page (stops noise from lines split differently)
-            new = [p for p in sorted(now_ph - old_ph) if words([p]) - old_w and not (side == "pbi" and any(raw(b["text"]) in raw(p) for b in PENDING))]   # Pending is reported below, by row
-            gone = [p for p in sorted(old_ph - now_ph) if words([p]) - now_w]
+            old_raw = PREV.get(side + "_raw", {}).get(pg, raw(" ".join(old_ph))); now_raw = SNAP[side + "_raw"].get(pg, "")
+            # v17.3: a label counts as new only if its letters do not appear anywhere on that page last time (and the other
+            # way round for gone). Picture-reading joins or splits words differently each day; this ignores that.
+            new = [p for p in sorted(now_ph - old_ph) if words([p]) - old_w and raw(p) not in old_raw
+                   and not any(raw(w) in raw(p) for w in SKIP_PHRASES)]                  # 'not final' labels are reported below
+            gone = [p for p in sorted(old_ph - now_ph) if words([p]) - now_w and raw(p) not in now_raw
+                    and not any(raw(w) in raw(p) for w in SKIP_PHRASES)]
             if new: CHANGES.append(f"{label} · {tabname(pg)}: new text: " + " | ".join(f'"{x}"' for x in new[:8]) + (f" (+{len(new) - 8} more)" if len(new) > 8 else ""))
             if gone: CHANGES.append(f"{label} · {tabname(pg)}: text gone: " + " | ".join(f'"{x}"' for x in gone[:8]) + (f" (+{len(gone) - 8} more)" if len(gone) > 8 else ""))
-    old_p = {(p["page"], " / ".join(p["rows"])) for p in PREV.get("pending", [])}
-    now_p = {(b["page"], " / ".join(nm for nm, _ in b["lines"])) for b in PENDING}
+    # v17.3: compare the 'not final' labels by page and label text (row names under a box can come out jumbled)
+    old_p = {(p["page"], raw(p.get("text", "Pending Validation"))) for p in PREV.get("pending", [])}
+    now_p = {(b["page"], raw(b["text"])) for b in PENDING}
     for p in PREV.get("pending", []):
-        if (p["page"], " / ".join(p["rows"])) not in now_p:
-            CHANGES.append(f"Power BI · {PBI_TAB.get(p['page'], p['page'])}: '{p.get('text', 'Pending Validation')}' is GONE from " + " / ".join(p["rows"]) + " (compared again today)")
+        if (p["page"], raw(p.get("text", "Pending Validation"))) not in now_p:
+            CHANGES.append(f"Power BI · {PBI_TAB.get(p['page'], p['page'])}: '{p.get('text', 'Pending Validation')}' is GONE (those rows are compared again today)")
     for b in PENDING:
-        if (b["page"], " / ".join(nm for nm, _ in b["lines"])) not in old_p:
-            CHANGES.append(f"Power BI · {PBI_TAB.get(b['page'], b['page'])}: NEW '{b['text']}' on " + " / ".join(nm for nm, _ in b["lines"]))
+        if (b["page"], raw(b["text"])) not in old_p:
+            CHANGES.append(f"Power BI · {PBI_TAB.get(b['page'], b['page'])}: NEW '{b['text']}' label (rows under it are not compared)")
 SNAP_FILE = os.path.join(SNAP_DIR, f"snapshot_{TODAY}.json"); json.dump(SNAP, open(SNAP_FILE, "w", encoding="utf-8"), indent=1)
 PREV_LABEL = PREV["date"] if PREV else None
 print("Compared with the snapshot of:", PREV_LABEL or "none yet (first run - changes will show from the next run)", "| changes found:", len(CHANGES))
@@ -826,16 +845,26 @@ FILL = {"Match": "C6E0B4", "Match – style only": "FFE699", "No match": "F8CBAD
 FIX = {"Match": "No", "Match – style only": "No", "No match": "Investigate", CHECK: "Check manually", SKIP: "No - not compared"}
 wb = Workbook(); ws = wb.active; ws.title = "Summary"
 ws["A1"] = f"{REPORT}: Power BI PDF vs Databricks PDF (automated, tables and KPI cards)"; ws["A1"].font = Font(bold=True, size=14)
-for i, (a, b) in enumerate([("Week", WEEK), ("Power BI last updated", PBI_TIME), ("Run on", now.strftime("%Y-%m-%d %I:%M %p")), ("Databricks side", "read from the PDF as a picture (OCR), two reads")], 2):
+for i, (a, b) in enumerate([("Week", WEEK), ("Power BI last updated", PBI_TIME), ("Run on", now.strftime("%Y-%m-%d %I:%M %p")), ("Databricks side", "read from the PDF as a picture (OCR), three reads")], 2):
     ws.cell(i, 1, a); ws.cell(i, 2, b)
-for j, h in enumerate(["Tab", "Compared"] + ORDER + ["Same number (of cells read)"], 1):
-    c = ws.cell(7, j, h); c.font = Font(bold=True, color="FFFFFF"); c.fill = PatternFill("solid", fgColor="1F3864")
-for i, (tab, r) in enumerate(list(by_tab.iterrows()) + [("All tabs", n)], 8):
-    vals = [tab, int(r.sum())] + [int(r[k]) for k in ORDER] + [(r["Match"] + r["Match – style only"]) / max(r.sum() - r[CHECK], 1)]
-    for j, v in enumerate(vals, 1): ws.cell(i, j, v)
-    ws.cell(i, len(vals)).number_format = "0.0%"
-ws.cell(i + 1, 1, "Not compared (a report says the number is not final)"); ws.cell(i + 1, 2, n_skip)
-for col, w in zip("ABCDEFG", [34, 30, 12, 20, 12, 16, 28]): ws.column_dimensions[col].width = w
+# v17.1: same counting as the chart and email - % of ALL numbers found (not-compared numbers count as not confirmed)
+HDR = ["Tab", "Total numbers", "Compared"] + ORDER + ["Not compared", "Match % (of all numbers)"]
+for j_, h in enumerate(HDR, 1):
+    c = ws.cell(7, j_, h); c.font = Font(bold=True, color="FFFFFF"); c.fill = PatternFill("solid", fgColor="1F3864")
+_bt = res.groupby("tab")["Match?"].value_counts().unstack(fill_value=0).reindex(index=list(TAB_NAMES.values()), columns=ORDER + [SKIP], fill_value=0)
+_first = 8
+for i, (tab, r) in enumerate(_bt.iterrows(), _first):
+    ws.cell(i, 1, tab)
+    for k_, key in enumerate(ORDER + [SKIP]): ws.cell(i, 4 + k_, int(r[key]))          # D..H: Match, Style, No match, Check, Not compared
+    ws.cell(i, 3, f"=SUM(D{i}:G{i})")                                                  # compared
+    ws.cell(i, 2, f"=C{i}+H{i}")                                                       # total = compared + not compared
+    ws.cell(i, 9, f"=IF(B{i}=0,0,(D{i}+E{i})/B{i})"); ws.cell(i, 9).number_format = "0.0%"
+i += 1; _last = i - 1
+ws.cell(i, 1, "All tabs").font = Font(bold=True)
+for col in "BCDEFGH": ws[f"{col}{i}"] = f"=SUM({col}{_first}:{col}{_last})"; ws[f"{col}{i}"].font = Font(bold=True)
+ws.cell(i, 9, f"=IF(B{i}=0,0,(D{i}+E{i})/B{i})"); ws.cell(i, 9).number_format = "0.0%"; ws.cell(i, 9).font = Font(bold=True)
+ws.cell(i + 2, 1, "Not compared = a report marks the number as not final (e.g. 'Pending Validation'). Reasons are in the tab sheets.").font = Font(italic=True, color="6B7280")
+for col, w in zip("ABCDEFGHI", [34, 14, 12, 10, 18, 11, 16, 14, 24]): ws.column_dimensions[col].width = w
 for tab in TAB_NAMES.values():
     sh = wb.create_sheet(tab)
     sh.append(["Metric / KPI", "Where it is", "Databricks value", "Power BI value", "Match?", "Fix needed?", "Comments"])
@@ -845,7 +874,15 @@ for tab in TAB_NAMES.values():
         sh.cell(sh.max_row, 5).fill = PatternFill("solid", fgColor=FILL[r["Match?"]])
     for col, w in zip("ABCDEFG", [58, 28, 18, 18, 20, 16, 70]): sh.column_dimensions[col].width = w
     sh.freeze_panes = "A2"; sh.auto_filter.ref = f"A1:G{sh.max_row}"
-XLSX = os.path.join(OUT_DIR, f"Validation_auto_{TODAY}.xlsx"); wb.save(XLSX); print("Excel saved:", XLSX)
+XLSX = os.path.join(OUT_DIR, f"Validation_auto_{TODAY}.xlsx")
+# v17.1: saving an Excel straight into the Workspace folder can fail without an error (Dec 14), most often when a file
+# with the same name is already there. Save on the cluster disk first, then copy, then check it is really there.
+import shutil
+_tmp = "/tmp/" + os.path.basename(XLSX); wb.save(_tmp)
+if os.path.exists(XLSX): os.remove(XLSX)
+shutil.copy(_tmp, XLSX)
+if os.path.exists(XLSX) and os.path.getsize(XLSX) > 0: print("Excel saved:", XLSX, f"({os.path.getsize(XLSX):,} bytes)")
+else: print("*** EXCEL NOT SAVED ***  A copy is on the cluster at", _tmp, "- run this cell again.")
 
 # COMMAND ----------
 # MAGIC %md
