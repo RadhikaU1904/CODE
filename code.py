@@ -395,6 +395,21 @@ def compare(dbx_rows, dbx_page1_lines, pbi_rows, pbi_pages):
                         for o in range(len(pv) - n + 1):
                             sc = sum(num(a) == num(b) for a, b in zip(d["vals"], pv[o:o + n]))
                             if sc >= max(3, -(-n * 6 // 10)) and (best is None or sc > best[0][0]): best = ((sc, 0), j, pv[o:o + n]); found_by_values = True
+                if d and best is None and n >= 3:
+                    # v17.6: on a day when this row really differs, fewer numbers agree (Dec 16 Placed Orders: 2 of 4). Accept a line with
+                    # the same kinds of numbers (K / % / M / %) and at least 2 agreeing, but only if exactly one such line is on the page.
+                    kinds = [vkind(v) for v in d["vals"][:n]]
+                    loose = []
+                    for j, r in enumerate(pbi_rows):
+                        if j in used_p or r["page"] != pp or r["key"]: continue
+                        pv = [v for v in r["vals"] if v != "NA"] if present else r["vals"]
+                        for o in range(len(pv) - n + 1):
+                            w = pv[o:o + n]
+                            sc = sum(num(a_) == num(b_) for a_, b_ in zip(d["vals"], w))
+                            if sc >= 2 and [vkind(v) for v in w] == kinds: loose.append((sc, j, w))
+                    top = [x for x in loose if x[0] == max((y[0] for y in loose), default=0)]
+                    if len(top) == 1:
+                        best = ((top[0][0], 0), top[0][1], top[0][2]); found_by_values = True
                 # v16: a Power BI "row" that agrees on no number and is either much longer than the table row or only a
                 # partial name match is chart labels (Dec 14: Delivered Orders read 574.2K / 571.8K from the chart) -> Check manually
                 gap_note = ""
@@ -461,7 +476,7 @@ def compare(dbx_rows, dbx_page1_lines, pbi_rows, pbi_pages):
                         pv = p["vals"][q - m]; emit(table, label, cname, dv, pv, *verdict(dv, pv, d["conf"][di]))
     return pd.DataFrame(res)
 
-print("Rules are ready. (version 17.3: any 'not final' label on either report, reasons from the report text)")
+print("Rules are ready. (version 18: funnel read by position, any 'not final' label label on either report, reasons from the report text)")
 
 # COMMAND ----------
 # MAGIC %md
@@ -593,6 +608,46 @@ import os, datetime as dt
 from zoneinfo import ZoneInfo
 now = dt.datetime.now(ZoneInfo(TIMEZONE)); TODAY = now.strftime("%Y-%m-%d")
 TAB_NAMES = {1: "Executive Summary", 2: "Sales & Volume", 3: "Category & Operations", 4: "Geography", 5: "Rx Delivery"}   # Databricks PDF page -> tab
+# ---- v18: Rx Delivery funnel in Power BI, read by POSITION (top to bottom), not by name or by agreeing numbers ----
+# The funnel numbers are labels inside shapes whose size follows the data, so they move up/down a little each day.
+# The funnel always has the same 4 stages in the same order, so: find the label column, take the number lines
+# between "Order Ready Session" and "Delivered Orders", sort them top to bottom and give them out in order.
+FUNNEL_TABLE = "Rx Delivery Funnel"
+def read_funnel(path):
+    NUMW = re.compile(r"^[-+]?\$?\d[\d,.]*[KMB%]?$")
+    with pdfplumber.open(path) as pdf:
+        for page in pdf.pages:
+            words = page.extract_words()
+            for s_ in [w for w in words if w["text"].lower() == "session"]:
+                line = [w for w in words if abs(w["top"] - s_["top"]) <= 3 and w["x1"] <= s_["x1"] and s_["x0"] - w["x0"] < 350]
+                if not any(w["text"].lower() == "ready" for w in line): continue
+                lx0 = min(w["x0"] for w in line)
+                dl = [w for w in words if w["text"].lower() == "delivered" and abs(w["x0"] - lx0) < 20 and 0 < w["top"] - s_["top"] < 300
+                      and any(o["text"].lower().startswith("order") and abs(o["top"] - w["top"]) <= 3 and 0 <= o["x0"] - w["x1"] < 15 for o in words)]
+                if not dl: continue
+                d_ = min(dl, key=lambda w: w["top"])
+                xr = max(w["x1"] for w in line + [d_]) + 5
+                nums = sorted([w for w in words if NUMW.match(w["text"]) and w["x0"] > xr and s_["top"] - 15 <= w["top"] <= d_["bottom"] + 15],
+                              key=lambda w: w["top"])
+                groups = []
+                for w in nums:
+                    if groups and w["top"] - groups[-1][-1]["top"] <= 6: groups[-1].append(w)
+                    else: groups.append([w])
+                groups = [[x["text"] for x in sorted(g, key=lambda x: x["x0"])] for g in groups if len(g) >= 3]
+                if len(groups) == 4 and all(len(g) == 4 for g in groups): return groups
+    return None
+FUNNEL = read_funnel(PBI_PDF)
+_frows = [spec(r)[0][0] for t in TABLES if t[0] == FUNNEL_TABLE for r in t[6]]
+if FUNNEL:
+    for i in res.index[res["table"] == FUNNEL_TABLE]:
+        r = res.loc[i]
+        if r["row"] not in _frows or r["column"] not in M4: continue
+        p = FUNNEL[_frows.index(r["row"])][M4.index(r["column"])]; d = str(r["Databricks"])
+        st, note = (verdict(d, p) if d not in ("", "?") else (CHECK, "This Databricks number could not be read."))
+        res.at[i, "Power BI"] = p; res.at[i, "Match?"] = st; res.at[i, "Note"] = note or "Power BI funnel read by position (top to bottom)."
+    print("Power BI funnel read by position:", " | ".join(f"{n}: {' / '.join(v)}" for n, v in zip(_frows, FUNNEL)))
+else:
+    print("Power BI funnel could not be read by position - kept the normal reading.")
 res["tab"] = res["table"].map({t[0]: TAB_NAMES[t[1]] for t in TABLES})
 
 # ---- v16: rows under a Power BI "Pending Validation" box are not compared (the pair is skipped on both sides) ----
@@ -657,32 +712,44 @@ print("Notes seen - Power BI:", len(NOTES_PBI), "| Databricks:", len(NOTES_DBX))
 import json, glob
 SNAP_DIR = os.path.join(globals().get("OUT_ROOT", OUT_DIR), "snapshots"); os.makedirs(SNAP_DIR, exist_ok=True)
 NUMTOK = re.compile(r"[-+$▲▼↑↓△Δ]*\d[\d,.]*\s*[KMB%]?")
-SNAP_SKIP = ("weekshown", "lastupdated", "dataupdated", "asof", "walmartweek", "refreshed")
+SNAP_SKIP = ("weekshown", "lastupdated", "dataupdated", "asof", "walmartweek", "refreshed", "executiveread", "bottomline", "pageof")
 def phrase(t):
     t = re.sub(r"[^A-Za-z&%/ ]", " ", NUMTOK.sub(" ", t)); return re.sub(r"\s+", " ", t).strip()
 def page_phrases(pages_lines):
     out = {}
     for pg, lines in pages_lines:
         ph = {phrase(t) for t in lines}
-        out[str(pg)] = sorted(p for p in ph if len(raw(p)) >= 4 and re.search(r"[A-Za-z]{3}", p) and not any(k in raw(p) for k in SNAP_SKIP)
-                              and len(p.split()) <= 6                                   # v17.3: labels only - long sentences (Executive Read, footnotes) change every day
-                              and sum(len(w) == 1 for w in p.split()) < 2               # jumbled text from overlapping PDF layers ("R x e rcMh")
-                              and not re.search(r"[a-z][A-Z][a-z]*[A-Z]|\b[A-Z]{2}[a-z]{3,}", p))   # "VKisits", "rcMh" style jumbles
+        out[str(pg)] = sorted(p for p in ph if keep_label(p))
     return out
+def keep_label(p):
+    """v17.4: a short, clean label (row / column / table name). Used for today's snapshot AND to clean older snapshots."""
+    return (len(raw(p)) >= 4 and re.search(r"[A-Za-z]{3}", p) and not any(k in raw(p) for k in SNAP_SKIP)
+            and len(p.split()) <= 6                                      # long sentences (Executive Read, footnotes, glossary) change every day
+            and sum(len(w) == 1 for w in p.split()) < 2                  # jumbled text from overlapping PDF layers ("R x e rcMh")
+            and not re.search(r"[a-z][A-Z][a-z]*[A-Z]|\b[A-Z]{2}[a-z]{3,}", p)   # "VKisits", "rcMh"
+            and not re.search(r"([A-Za-z])\1\1", p)                    # "WWeeeekk" - the same letter printed 3 times
+            and not any(raw(w) in raw(p) for w in SKIP_PHRASES))         # 'not final' labels are reported separately
 def page_raw(pages_lines): return {str(pg): raw(" ".join(lines)) for pg, lines in pages_lines}
 SNAP = {"date": TODAY, "time": now.strftime("%H:%M"), "week": WEEK if "WEEK" in globals() else "",
         "pbi": page_phrases([(p, (txt or "").splitlines()) for p, txt in enumerate(pbi_pages, 1)]),
         "dbx": page_phrases([(p, [" ".join(x for x, _ in ln) for ln in lines]) for p, lines in enumerate(reads[3], 1)]),
         "pbi_raw": page_raw([(p, (txt or "").splitlines()) for p, txt in enumerate(pbi_pages, 1)]),
         "dbx_raw": page_raw([(p, [" ".join(x for x, _ in ln) for ln in lines]) for p, lines in enumerate(reads[3], 1)]),
+        "pbi_npages": len(pbi_pages), "dbx_npages": len(reads[3]),
         "pending": [{"page": b["page"], "text": b["text"], "rows": [nm for nm, _ in b["lines"]]} for b in PENDING]}
 def words(ph): return {w.lower() for p in ph for w in re.findall(r"[A-Za-z]{3,}", p)}
 prev_files = sorted(f for f in glob.glob(os.path.join(SNAP_DIR, "snapshot_*.json")) if os.path.basename(f) < f"snapshot_{TODAY}")
 PREV = json.load(open(prev_files[-1], encoding="utf-8")) if prev_files else None
+if PREV:                                   # v17.4: clean the old snapshot with today's rules (older versions saved sentences and jumbles)
+    for side in ("pbi", "dbx"):
+        PREV.setdefault(side + "_raw", {pg: raw(" ".join(ph)) for pg, ph in PREV[side].items()})   # keep ALL old text for the "was it there?" check
+        PREV[side] = {pg: [p for p in ph if keep_label(p)] for pg, ph in PREV[side].items()}
 CHANGES = []
 if PREV:
     for side, label, tabname in (("pbi", "Power BI", lambda p: PBI_TAB.get(int(p), f"page {p}")), ("dbx", "Databricks", lambda p: TAB_NAMES.get(int(p), f"page {p}"))):
-        for pg in sorted(set(SNAP[side]) | set(PREV[side]), key=int):
+        n_now, n_old = SNAP.get(side + "_npages"), PREV.get(side + "_npages")
+        if n_old and n_now != n_old: CHANGES.append(f"{label}: the PDF has {n_now} pages today (last run: {n_old}). Check that the full report was downloaded.")
+        for pg in sorted(set(SNAP[side]) & set(PREV[side]), key=int):       # pages on both days only; a missing page is reported once, above
             now_ph, old_ph = set(SNAP[side].get(pg, [])), set(PREV[side].get(pg, []))
             now_w, old_w = words(now_ph), words(old_ph)
             # report a line only if it has a word the other run did not have on that page (stops noise from lines split differently)
@@ -972,9 +1039,7 @@ if NOTES_PBI or NOTES_DBX:
     L += [f"- Power BI · {PBI_TAB.get(pg, f'page {pg}')}: {t}" for pg, t in NOTES_PBI]
     L += [f"- Databricks · {TAB_NAMES.get(pg, f'page {pg}')}: {t}" for pg, t in NOTES_DBX]
     L += [""]
-L += [f"What changed since the last run ({PREV_LABEL}):" if PREV_LABEL else "What changed since the last run: no earlier run saved yet - changes will show from the next run."]
-if PREV_LABEL: L += ([f"- {c}" for c in CHANGES] or ["- No new or missing text on either report."])
-L += [""]
+# v17.5: "What changed since the last run" is no longer in the email (it is still printed in the notebook, Step 5)
 
 # ---- automatic summary of how big the mismatches are ----
 def _val(v):
