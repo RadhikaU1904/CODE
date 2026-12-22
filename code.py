@@ -1,7 +1,19 @@
 SELECT
-  ROUND(100*SAFE_DIVIDE(SUM(numerator_value_ty), SUM(denominator_value_ty)), 2) AS rate_ty,
-  ROUND(100*SAFE_DIVIDE(SUM(numerator_value_ly), SUM(denominator_value_ly)), 2) AS rate_ly
+  metric_name,
+  -- all rows (Walmart + Sam's + null)
+  ROUND(SUM(numerator_value_ty), 2) AS all_num_ty,
+  ROUND(100*SAFE_DIVIDE(SUM(numerator_value_ty), SUM(denominator_value_ty)), 2) AS all_rate_ty,
+  -- Walmart only
+  ROUND(SUM(IF(op_company_code = 'WMT-US', numerator_value_ty, 0)), 2) AS wmt_num_ty,
+  ROUND(100*SAFE_DIVIDE(
+        SUM(IF(op_company_code = 'WMT-US', numerator_value_ty, 0)),
+        SUM(IF(op_company_code = 'WMT-US', denominator_value_ty, 0))), 2) AS wmt_rate_ty
 FROM `wmt-hnw-bi-user-prod.team_wmt_hw_agg_prod.market_bus_growth_metric`
-WHERE metric_name = 'sales_conversion'
-  AND calendar_date BETWEEN '2026-01-31' AND '2026-12-21'
-  AND op_company_code = 'WMT-US';
+WHERE calendar_date BETWEEN '2026-01-31' AND '2026-12-21'
+  AND metric_name IN (
+    'classic_fill_utilisation','complete_adj_scripts_sold','complete_scripts_sold',
+    'doorstep_rts','imz_administered_from_rec','imz_per_encounter','patient_conversion',
+    'patients_aggreeing_to_recommendation','perc_imz_from_rec','sales_conversion',
+    'click_thru_rate','msg_sent','script_plan_itp_numbers','script_plan_numbers')
+GROUP BY metric_name
+ORDER BY metric_name;
