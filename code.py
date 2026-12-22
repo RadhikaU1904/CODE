@@ -267,13 +267,34 @@ def ocr_lines(result, gap=25):
         for x, y, t, s in ln: parts[min(rows, key=lambda r: abs(r - y))].append((x, t, s))
         for r in rows: out.append([(t, s) for x, t, s in sorted(parts[r])])
     return out
+SHIFTED_ROWS = []   # v18.1: Databricks rows whose numbers were found on the line under the row name
 def dbx_rows_from_lines(pages_lines):
+    """v18.1 backup step: sometimes a row name (e.g. "Order Ready Session") sits alone on its line and its numbers land on the
+    next line together with the column headers ("Total  WoW%  Total  YoY%  384.8K ..."). Only in that case are the numbers given
+    to the row name above. A normal line (name and numbers together) is read exactly as before."""
     out = []
     for p, lines in enumerate(pages_lines, 1):
+        pending = None
         for ln in lines:
+            toks = [tk for t, s in ln for tk in pieces(t, s)]
+            has_val = any(k == "val" for k, x, cf in toks)
+            if pending is not None and has_val:
+                i = 0
+                while i < len(toks) and toks[i][0] != "val": i += 1
+                lead = [raw(x) for k, x, cf in toks[:i] if raw(x)]
+                # only headers before the numbers, and at least one real header (not just "Total", which can be a real row)
+                if lead and all(k in HEADER_WORDS for k in lead) and any(k != "total" for k in lead):
+                    toks = [("name", pending, 1.0)] + toks[i:]
+                    SHIFTED_ROWS.append((p, pending))
+            if has_val:
+                pending = None
+            else:
+                real = [x for k, x, cf in toks if raw(x) and raw(x) not in HEADER_WORDS
+                        and not any(w in raw(x) for w in IGNORE_TEXT)]
+                pending = real[0] if len(real) == 1 and is_row_name(real[0]) else None
             cur = None
-            for t, s in ln:
-                for kind, x, cf in pieces(t, s):
+            for kind, x, cf in toks:
+                if True:
                     if kind == "val":
                         if cur: cur["vals"].append(x); cur["conf"].append(cf)
                         continue
@@ -476,7 +497,7 @@ def compare(dbx_rows, dbx_page1_lines, pbi_rows, pbi_pages):
                         pv = p["vals"][q - m]; emit(table, label, cname, dv, pv, *verdict(dv, pv, d["conf"][di]))
     return pd.DataFrame(res)
 
-print("Rules are ready. (version 18: funnel read by position, any 'not final' label label on either report, reasons from the report text)")
+print("Rules are ready. (version 18.1: funnel read by position, Databricks row numbers found on the next line, any 'not final' label label on either report, reasons from the report text)")
 
 # COMMAND ----------
 # MAGIC %md
@@ -591,6 +612,8 @@ def merge_reads(r1, r2):
             out.at[i, "Match?"] = "No match"; out.at[i, "Note"] = "Read with low confidence, but both reads of the Databricks PDF agree."
     return out
 _r = [compare(dbx_rows_from_lines(reads[s]), reads[s][0], pbi_rows, pbi_pages) for s in (3, 4, 5)]
+_sh = sorted(set(SHIFTED_ROWS))
+if _sh: print("Databricks rows whose numbers were on the next line (backup step used):", ", ".join(f"page {p}: {n}" for p, n in _sh))
 res = merge_reads(_r[0], _r[1])
 for i in range(len(res)):
     if res.at[i, "Match?"] != CHECK or "disagree" not in str(res.at[i, "Note"]) or i >= len(_r[2]): continue
